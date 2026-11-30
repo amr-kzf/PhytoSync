@@ -10,8 +10,8 @@ from requests.exceptions import HTTPError
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from app import app, db
-from models import User, CropStandard, UserCrop, CropLog, Topic, Answer, PredictionReport
+from webapp.app import app, db
+from webapp.models import User, CropStandard, UserCrop, CropLog, Topic, Answer, PredictionReport
 
 class TestFullPlatformIntegration(unittest.TestCase):
     def setUp(self):
@@ -23,7 +23,7 @@ class TestFullPlatformIntegration(unittest.TestCase):
         self.app_context.push()
         
         db.create_all()
-        from seed_crops import seed_database
+        from webapp.seed.seed_crops import seed_database
         seed_database()
         
         # Create verified test user
@@ -56,7 +56,7 @@ class TestFullPlatformIntegration(unittest.TestCase):
         self.app_context.pop()
 
     @patch.dict(os.environ, {"STORMGLASS_API_KEY": "test-weather-key"})
-    @patch("app.requests.get")
+    @patch("webapp.app.requests.get")
     def test_dashboard_marks_live_weather_and_shows_humidity(self, get_weather):
         geocoding_response = Mock()
         geocoding_response.json.return_value = {
@@ -104,7 +104,7 @@ class TestFullPlatformIntegration(unittest.TestCase):
         self.assertNotIn(b"Sample weather", response.data)
 
     @patch.dict(os.environ, {"STORMGLASS_API_KEY": "test-weather-key"})
-    @patch("app.requests.get")
+    @patch("webapp.app.requests.get")
     def test_dashboard_labels_fallback_weather_as_sample(self, get_weather):
         geocoding_response = Mock()
         geocoding_response.json.return_value = {
@@ -123,7 +123,7 @@ class TestFullPlatformIntegration(unittest.TestCase):
         self.assertIn(b"65%", response.data)
 
     @patch.dict(os.environ, {"STORMGLASS_API_KEY": ""})
-    @patch("app.requests.get")
+    @patch("webapp.app.requests.get")
     def test_dashboard_uses_sample_when_weather_key_is_missing(self, get_weather):
         response = self.client.get("/dashboard")
 

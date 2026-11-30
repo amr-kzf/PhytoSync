@@ -8,12 +8,16 @@ from flask import Blueprint, render_template, request, jsonify, session, redirec
 from datetime import date
 import json
 
-from extensions import db
-from models import UserCrop, CropLog
-from utils.disease_model import predict_leaf_disease, get_active_predictor
-from fieldguard.services.advisory import irrigation_advice, sustainability_score
-from fieldguard.schemas import SensorContext
-from localization import current_language, localize_disease_result, translate_text
+from webapp.extensions import db
+from webapp.models import UserCrop, CropLog
+from ai.service import (
+    SensorContext,
+    get_active_predictor,
+    irrigation_advice,
+    predict_leaf_disease,
+    sustainability_score,
+)
+from webapp.localization import current_language, localize_disease_result, translate_text
 
 disease_bp = Blueprint("disease_detection", __name__)
 MAX_UPLOAD_BYTES = 8 * 1024 * 1024

@@ -9,7 +9,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 from sklearn.metrics import accuracy_score, classification_report, confusion_matrix, f1_score
 
-from model.predict import ArtifactPredictor
+from ai.disease.predict import ArtifactPredictor
 
 
 def main() -> None:

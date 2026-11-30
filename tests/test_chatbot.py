@@ -5,8 +5,8 @@ from unittest.mock import patch
 
 from openai import APIError
 
-from chatbot import DEFAULT_GROQ_MODEL, GROQ_BASE_URL
-from app import app
+from webapp.routes.chatbot import DEFAULT_GROQ_MODEL, GROQ_BASE_URL
+from webapp.app import app
 
 
 class TestGroqChatbot(unittest.TestCase):
@@ -14,7 +14,7 @@ class TestGroqChatbot(unittest.TestCase):
         self.client = app.test_client()
 
     @patch.dict(os.environ, {"GROQ_API_KEY": "test-key", "GROQ_MODEL": "test-model"})
-    @patch("chatbot.OpenAI")
+    @patch("webapp.routes.chatbot.OpenAI")
     def test_uses_configured_groq_model(self, openai_client):
         completion = openai_client.return_value.chat.completions.create.return_value
         completion.choices = [
@@ -34,7 +34,7 @@ class TestGroqChatbot(unittest.TestCase):
         )
 
     @patch.dict(os.environ, {"GROQ_API_KEY": "test-key", "GROQ_MODEL": "test-model"})
-    @patch("chatbot.OpenAI")
+    @patch("webapp.routes.chatbot.OpenAI")
     def test_groq_connection_error_returns_service_error(self, openai_client):
         openai_client.return_value.chat.completions.create.side_effect = APIError(
             "Groq connection failed",
@@ -52,7 +52,7 @@ class TestGroqChatbot(unittest.TestCase):
         "GROQ_API_KEY": "test-key",
         "GROQ_MODEL": "llama-3.3-70b-versatile"
     })
-    @patch("chatbot.OpenAI")
+    @patch("webapp.routes.chatbot.OpenAI")
     def test_expired_model_returns_actionable_error(self, openai_client):
         error = APIError("Model is no longer available", request=None, body=None)
         error.status_code = 404
@@ -65,7 +65,7 @@ class TestGroqChatbot(unittest.TestCase):
         self.assertIn("llama-3.3-70b-versatile", response.get_json()["error"])
 
     @patch.dict(os.environ, {"GROQ_API_KEY": "test-key"})
-    @patch("chatbot.OpenAI")
+    @patch("webapp.routes.chatbot.OpenAI")
     def test_rejected_key_returns_actionable_error(self, openai_client):
         error = APIError("Invalid API key", request=None, body=None)
         error.status_code = 401
@@ -77,7 +77,7 @@ class TestGroqChatbot(unittest.TestCase):
         self.assertIn("new GROQ_API_KEY", response.get_json()["error"])
 
     @patch.dict(os.environ, {"GROQ_API_KEY": "test-key", "GROQ_MODEL": ""})
-    @patch("chatbot.OpenAI")
+    @patch("webapp.routes.chatbot.OpenAI")
     def test_uses_default_groq_model(self, openai_client):
         completion = openai_client.return_value.chat.completions.create.return_value
         completion.choices = [
@@ -93,7 +93,7 @@ class TestGroqChatbot(unittest.TestCase):
         )
 
     @patch.dict(os.environ, {"GROQ_API_KEY": ""})
-    @patch("chatbot.OpenAI")
+    @patch("webapp.routes.chatbot.OpenAI")
     def test_uses_offline_advisory_when_key_is_missing(self, openai_client):
         response = self.client.post("/chatbot", json={"question": "How do I care for wheat?"})
 

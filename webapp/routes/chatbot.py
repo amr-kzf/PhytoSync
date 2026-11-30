@@ -3,7 +3,7 @@ import logging
 import re
 from flask import Blueprint, request, jsonify, session
 from openai import APIError, OpenAI
-from localization import current_language
+from webapp.localization import current_language
 
 chatbot_bp = Blueprint("chatbot", __name__, template_folder="templates", static_folder="static")
 logger = logging.getLogger(__name__)

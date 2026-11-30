@@ -1,5 +1,5 @@
 from app import app, db
-from models import CropStandard
+from webapp.models import CropStandard
 
 # Bundled crop-tracking knowledge base.
 # Values are demonstration defaults and require local Egyptian agronomic calibration.

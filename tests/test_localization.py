@@ -4,8 +4,8 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from app import app
-from localization import localize_disease_result, translate_text
+from webapp.app import app
+from webapp.localization import localize_disease_result, translate_text
 
 
 class LocalizationTests(unittest.TestCase):
@@ -54,7 +54,7 @@ class LocalizationTests(unittest.TestCase):
         self.assertIn("مرحبًا", data["response"])
 
     @patch.dict(os.environ, {"GROQ_API_KEY": "test-key"})
-    @patch("chatbot.OpenAI")
+    @patch("webapp.routes.chatbot.OpenAI")
     def test_hosted_assistant_prompt_uses_selected_language(self, openai_client):
         self.select_language("ar")
         completion = openai_client.return_value.chat.completions.create.return_value
@@ -84,7 +84,7 @@ class LocalizationTests(unittest.TestCase):
         self.assertEqual(translate_text("rice", "ar"), "أرز")
         self.assertEqual(translate_text("IRRIGATE_NOW", "ar"), "الري الآن")
 
-    @patch("disease_detection.predict_leaf_disease")
+    @patch("webapp.routes.disease_detection.predict_leaf_disease")
     def test_disease_api_includes_arabic_display_label(self, predict):
         self.select_language("ar")
         predict.return_value = {

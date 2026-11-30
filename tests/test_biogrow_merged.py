@@ -3,8 +3,8 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import unittest
-from app import app, db
-from models import User, CropStandard, Topic, Answer
+from webapp.app import app, db
+from webapp.models import User, CropStandard, Topic, Answer
 
 class TestPhytoSyncMerged(unittest.TestCase):
     def setUp(self):
@@ -16,7 +16,7 @@ class TestPhytoSyncMerged(unittest.TestCase):
         self.app_context.push()
         
         db.create_all()
-        from seed_crops import seed_database
+        from webapp.seed.seed_crops import seed_database
         seed_database()
         
         user = User(

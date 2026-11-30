@@ -220,7 +220,7 @@ class ArtifactPredictor:
         gradcam_b64 = None
         if generate_cam:
             try:
-                from model.gradcam import generate_gradcam_overlay
+                from ai.disease.gradcam import generate_gradcam_overlay
                 base_tensor = self._transform(image).unsqueeze(0)
                 gradcam_b64 = generate_gradcam_overlay(self._model, base_tensor, image, top_idx)
             except Exception as e:

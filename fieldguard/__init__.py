@@ -1,1 +1,0 @@
-"""PhytoSync platform package."""

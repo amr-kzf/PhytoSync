@@ -2,9 +2,9 @@ import unittest
 
 from fastapi.testclient import TestClient
 
-from fieldguard.main import app
-from fieldguard.schemas import SensorContext
-from fieldguard.services.advisory import irrigation_advice, sustainability_score
+from api.main import app
+from ai.advisory.schemas import SensorContext
+from ai.advisory.advisory import irrigation_advice, sustainability_score
 
 
 class AdvisoryTests(unittest.TestCase):

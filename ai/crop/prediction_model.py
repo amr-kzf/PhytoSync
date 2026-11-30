@@ -73,10 +73,11 @@ def load_model():
     if _cached_model is not None:
         return _cached_model
         
-    model_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), 'crop_app.pkl')
+    repo_root = os.path.dirname(os.path.dirname(os.path.dirname(__file__)))
+    model_path = os.path.join(repo_root, 'artifacts', 'crop_app.pkl')
     if not os.path.exists(model_path):
-        from utils.train_crop_model import train_and_save_model
-        csv_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), 'Crop_recommendation_dataset_fixed.csv')
+        from ai.crop.train_crop_model import train_and_save_model
+        csv_path = os.path.join(repo_root, 'data', 'Crop_recommendation_dataset_fixed.csv')
         _cached_model = train_and_save_model(csv_path=csv_path, output_path=model_path)
     else:
         _cached_model = joblib.load(model_path)

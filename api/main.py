@@ -10,45 +10,25 @@ from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.responses import HTMLResponse, Response
 from PIL import Image, UnidentifiedImageError
 
-from fieldguard.schemas import AdvisoryResponse, Esp32CaptureRequest, PredictionResponse, SensorContext
-from fieldguard.services.advisory import irrigation_advice, precautions_for, sustainability_score
-from fieldguard.services.image_quality import analyze_image_quality
-from model.legacy_reference import convert as convert_legacy_reference
-from model.predict import ArtifactPredictor, ModelNotConfiguredError
+from ai.advisory.schemas import AdvisoryResponse, Esp32CaptureRequest, PredictionResponse, SensorContext
+from ai.service import (
+    ModelNotConfiguredError,
+    analyze_image_quality,
+    get_active_predictor,
+    get_predictor_status,
+    irrigation_advice,
+    precautions_for,
+    sustainability_score,
+)
 
 MAX_UPLOAD_BYTES = 8 * 1024 * 1024
 # Artifact predictor configured with fine-tuned in-field weights
 app = FastAPI(title="PhytoSync", version="0.1.0")
-predictor = ArtifactPredictor(
-    weights_path=os.getenv("PHYTOSYNC_WEIGHTS", os.getenv("AGRISMART_WEIGHTS", "artifacts/current/best_model.pt")),
-    class_names_path=os.getenv("PHYTOSYNC_CLASS_NAMES", os.getenv("AGRISMART_CLASS_NAMES", "artifacts/current/class_names.json")),
-)
-public_baseline_predictor = ArtifactPredictor(
-    "artifacts/public_plantvillage_baseline/best_model.pt",
-    "artifacts/public_plantvillage_baseline/class_names.json",
-)
-_legacy_predictor: ArtifactPredictor | None = None
-
-
-def active_predictor() -> tuple[ArtifactPredictor, str, str]:
-    global _legacy_predictor
-    if predictor.is_configured:
-        return predictor, "official_artifact", "Official-label artifact configured locally. Report only measured evaluation results."
-    if public_baseline_predictor.is_configured:
-        return public_baseline_predictor, "public_plantvillage_baseline", "Public PlantVillage baseline: lab-condition validation only; it is not an organizer-held-out field score."
-    reference_h5 = "./.references/Predictive-Plant-Care-System/ai_models/plant_disease_detection.h5"
-    reference_labels = "./.references/Predictive-Plant-Care-System/ai_models/categories.json"
-    if os.path.isfile(reference_h5) and os.path.isfile(reference_labels):
-        if _legacy_predictor is None:
-            weights, labels = convert_legacy_reference(reference_h5, reference_labels, "artifacts/legacy_reference")
-            _legacy_predictor = ArtifactPredictor(weights, labels, architecture="mobilenet_v2")
-        return _legacy_predictor, "legacy_reference_demo", "Demo only: inherited 38-class PlantVillage reference artifact, not an organizer label set or locally field-tested model."
-    raise ModelNotConfiguredError("No trained artifact is available. Add official weights and class_names.json, or clone the documented reference repositories for demo mode.")
 
 
 @app.get("/api/health")
 def health() -> dict[str, bool]:
-    return {"ok": True, "model_configured": predictor.is_configured, "public_baseline_available": public_baseline_predictor.is_configured, "legacy_demo_available": os.path.isfile("./.references/Predictive-Plant-Care-System/ai_models/plant_disease_detection.h5")}
+    return get_predictor_status()
 
 
 @app.get("/favicon.ico", include_in_schema=False, status_code=204)
@@ -82,7 +62,7 @@ def prediction_response(payload: bytes) -> PredictionResponse:
     except (UnidentifiedImageError, OSError):
         raise HTTPException(status_code=422, detail="Upload a valid image file.") from None
     try:
-        selected_predictor, model_mode, model_notice = active_predictor()
+        selected_predictor, model_mode, model_notice = get_active_predictor(raise_if_unconfigured=True)
         result = selected_predictor.predict_bytes(payload)
     except ModelNotConfiguredError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc

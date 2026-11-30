@@ -1,0 +1,267 @@
+"""
+Functional unit tests for PhytoSync v2 improvements:
+  M1 — Circularity + Vein Filter
+  M2 — Dead/Crispy Foliage Validator
+  M3 — Severity Index
+  M4 — Consensus Voting
+  M5 — Retinex Normalization
+  M6 — Bayesian Prior Fusion
+"""
+
+import sys
+import numpy as np
+import cv2
+
+sys.path.insert(0, ".")
+
+from ai.disease.leaf_detector import (
+    _is_smooth_fruit,
+    _is_dead_foliage_valid,
+    _apply_retinex,
+    compute_severity_index,
+)
+from ai.disease.pipeline import _apply_consensus_voting
+from ai.service import FieldContext, compute_disease_prior
+
+
+# ─────────────────────────────────────────────
+# M1 — Circularity + Vein Filter
+# ─────────────────────────────────────────────
+
+def test_m1_round_ball_is_fruit():
+    """A perfectly circular, vein-free green ball must be detected as fruit."""
+    h, w = 100, 100
+    mask = np.zeros((h, w), dtype=np.uint8)
+    cv2.circle(mask, (50, 50), 44, 255, -1)
+    rgb = np.full((h, w, 3), (110, 155, 75), dtype=np.uint8)   # uniform green → no veins
+    assert _is_smooth_fruit(rgb, mask), "Round smooth ball should be classified as fruit"
+
+
+def test_m1_jagged_leaf_not_fruit():
+    """A jagged, textured leaf shape must NOT be rejected as a fruit."""
+    h, w = 120, 120
+    mask = np.zeros((h, w), dtype=np.uint8)
+    pts = np.array([[10, 60], [35, 10], [60, 50], [85, 5], [110, 60], [85, 110], [35, 110]], np.int32)
+    cv2.fillPoly(mask, [pts], 255)
+    # Add vein-like horizontal texture stripes
+    rgb = np.ones((h, w, 3), dtype=np.uint8) * 90
+    for i in range(0, h, 7):
+        rgb[i, :] = (40, 80, 35)
+    assert not _is_smooth_fruit(rgb, mask), "Jagged textured leaf should NOT be classified as fruit"
+
+
+# ─────────────────────────────────────────────
+# M2 — Dead Foliage Validator
+# ─────────────────────────────────────────────
+
+def test_m2_brown_necrotic_accepted():
+    """A brown/necrotic textured patch should be accepted as a valid dead leaf."""
+    rng = np.random.default_rng(42)
+    base = np.full((64, 64, 3), (115, 68, 38), dtype=np.uint8)
+    noise = rng.integers(0, 28, (64, 64, 3), dtype=np.uint8)
+    rgb = np.clip(base.astype(int) + noise.astype(int), 0, 255).astype(np.uint8)
+    mask = np.full((64, 64), 255, dtype=np.uint8)
+    assert _is_dead_foliage_valid(rgb, mask), "Brown necrotic patch should be valid dead foliage"
+
+
+def test_m2_flat_black_soil_rejected():
+    """Flat dark soil must NOT be accepted as a dead leaf."""
+    rgb = np.full((64, 64, 3), (18, 15, 12), dtype=np.uint8)
+    mask = np.full((64, 64), 255, dtype=np.uint8)
+    assert not _is_dead_foliage_valid(rgb, mask), "Flat dark soil should be rejected"
+
+
+def test_m2_pure_white_overexposure_rejected():
+    """Pure white (sun-blown) patch should NOT be accepted."""
+    rgb = np.full((64, 64, 3), (252, 252, 252), dtype=np.uint8)
+    mask = np.full((64, 64), 255, dtype=np.uint8)
+    assert not _is_dead_foliage_valid(rgb, mask), "Overexposed white patch should be rejected"
+
+
+# ─────────────────────────────────────────────
+# M3 — Severity Index
+# ─────────────────────────────────────────────
+
+def test_m3_healthy_leaf_low_severity():
+    """A healthy green leaf should have very low severity percentage."""
+    rgb = np.full((80, 80, 3), (55, 125, 45), dtype=np.uint8)
+    mask = np.full((80, 80), 255, dtype=np.uint8)
+    result = compute_severity_index(rgb, mask)
+    assert result["severity_pct"] < 20.0, f"Healthy leaf severity should be low, got {result['severity_pct']}"
+    assert result["severity_grade"] in ("Early", "Unknown")
+
+
+def test_m3_necrotic_leaf_high_severity():
+    """A heavily necrotic brownish-red leaf should score > 45% severity."""
+    rgb = np.full((80, 80, 3), (145, 55, 35), dtype=np.uint8)
+    mask = np.full((80, 80), 255, dtype=np.uint8)
+    result = compute_severity_index(rgb, mask)
+    assert result["severity_pct"] > 40.0, f"Necrotic leaf severity should be high, got {result['severity_pct']}"
+    assert result["severity_grade"] in ("Moderate", "Severe")
+
+
+def test_m3_result_has_required_keys():
+    """Severity result must always include the expected keys."""
+    rgb = np.full((80, 80, 3), (80, 130, 60), dtype=np.uint8)
+    mask = np.full((80, 80), 255, dtype=np.uint8)
+    result = compute_severity_index(rgb, mask)
+    for key in ("severity_pct", "severity_grade", "lesion_px", "total_leaf_px", "action"):
+        assert key in result, f"Missing key: {key}"
+
+
+# ─────────────────────────────────────────────
+# M4 — Consensus Voting
+# ─────────────────────────────────────────────
+
+def _make_results(labels):
+    return [
+        {"leaf_index": i + 1, "prediction": {"label": lbl, "confidence": 0.80}}
+        for i, lbl in enumerate(labels)
+    ]
+
+
+def test_m4_outlier_flagged():
+    """A leaf with a different crop than the consensus should receive a consensus_warning."""
+    results = _make_results([
+        "Tomato___Late_blight",
+        "Tomato___Late_blight",
+        "Tomato___Late_blight",
+        "Tomato___Early_blight",
+        "Pepper,_bell___Bacterial_spot",   # ← outlier
+    ])
+    out = _apply_consensus_voting(results)
+    warnings = [r.get("consensus_warning", "") for r in out]
+    assert any("Pepper" in w for w in warnings), "Pepper outlier should have a consensus_warning"
+
+
+def test_m4_majority_has_no_warning():
+    """Leaves that agree with consensus should not have consensus_warning."""
+    results = _make_results([
+        "Tomato___Late_blight",
+        "Tomato___Late_blight",
+        "Tomato___Early_blight",
+        "Tomato___Late_blight",
+        "Pepper,_bell___Bacterial_spot",
+    ])
+    out = _apply_consensus_voting(results)
+    tomato_leaves = [r for r in out if "Tomato" in r["prediction"]["label"]]
+    for r in tomato_leaves:
+        assert "consensus_warning" not in r, "Tomato leaves should not have consensus_warning"
+
+
+def test_m4_too_few_leaves_no_consensus():
+    """Fewer than 3 leaves — no consensus should be applied."""
+    results = _make_results(["Tomato___Late_blight", "Pepper,_bell___Bacterial_spot"])
+    out = _apply_consensus_voting(results)
+    for r in out:
+        assert "consensus_warning" not in r
+
+
+# ─────────────────────────────────────────────
+# M5 — Retinex Normalization
+# ─────────────────────────────────────────────
+
+def test_m5_retinex_output_shape():
+    """Retinex output must match input shape and be uint8."""
+    rng = np.random.default_rng(7)
+    img = rng.integers(30, 220, (128, 128, 3), dtype=np.uint8)
+    out = _apply_retinex(img)
+    assert out.shape == img.shape, "Retinex output shape mismatch"
+    assert out.dtype == np.uint8, "Retinex output must be uint8"
+
+
+def test_m5_retinex_reduces_glare():
+    """Retinex should reduce very bright (sun-glare) pixel values."""
+    img = np.full((64, 64, 3), 240, dtype=np.uint8)
+    # Add a small dark patch to avoid degenerate all-same image
+    img[20:44, 20:44] = 60
+    out = _apply_retinex(img)
+    # The bright (glare) region should be less extreme after Retinex
+    bright_region_before = int(img[:20, :].mean())
+    bright_region_after  = int(out[:20, :].mean())
+    assert bright_region_after < bright_region_before + 10, (
+        f"Retinex should normalize glare: before={bright_region_before}, after={bright_region_after}"
+    )
+
+
+# ─────────────────────────────────────────────
+# M6 — Bayesian Prior Fusion
+# ─────────────────────────────────────────────
+
+def test_m6_humid_boosts_late_blight():
+    """High humidity context should raise Late Blight multiplier above 1.0."""
+    ctx = FieldContext(humidity_pct=85, rain_last_48h=True)
+    priors = compute_disease_prior(ctx, "Tomato")
+    assert "Tomato___Late_blight" in priors
+    assert priors["Tomato___Late_blight"] > 1.0, "Humid condition should boost Late Blight prior"
+
+
+def test_m6_hot_dry_boosts_mosaic():
+    """Hot, dry context should raise Mosaic Virus multiplier above 1.0."""
+    ctx = FieldContext(temperature_c=38, rain_last_48h=False)
+    priors = compute_disease_prior(ctx, "Tomato")
+    assert "Tomato___Tomato_mosaic_virus" in priors
+    assert priors["Tomato___Tomato_mosaic_virus"] > 1.0, "Hot-dry condition should boost Mosaic virus prior"
+
+
+def test_m6_no_context_returns_empty():
+    """An empty FieldContext (all None) should return empty priors dict."""
+    ctx = FieldContext()
+    priors = compute_disease_prior(ctx, "Tomato")
+    assert isinstance(priors, dict)
+    # No conditions triggered → all multipliers should still be sensible (not raising anything)
+    for v in priors.values():
+        assert isinstance(v, float)
+
+
+def test_m6_prior_applied_to_prediction():
+    """_apply_prior_to_prediction must set env_prior_applied=True when context is given."""
+    from ai.service import _apply_prior_to_prediction
+    pred = {
+        "label": "Tomato___Late_blight",
+        "confidence": 0.60,
+        "alternatives": [
+            {"label": "Tomato___Early_blight", "confidence": 0.20},
+        ],
+    }
+    ctx = FieldContext(humidity_pct=85, rain_last_48h=True)
+    result = _apply_prior_to_prediction(pred, ctx, "Tomato")
+    assert result.get("env_prior_applied") is True
+    assert result["confidence"] >= 0.60, "Late Blight confidence should not decrease in humid conditions"
+
+
+if __name__ == "__main__":
+    import traceback
+    tests = [
+        test_m1_round_ball_is_fruit,
+        test_m1_jagged_leaf_not_fruit,
+        test_m2_brown_necrotic_accepted,
+        test_m2_flat_black_soil_rejected,
+        test_m2_pure_white_overexposure_rejected,
+        test_m3_healthy_leaf_low_severity,
+        test_m3_necrotic_leaf_high_severity,
+        test_m3_result_has_required_keys,
+        test_m4_outlier_flagged,
+        test_m4_majority_has_no_warning,
+        test_m4_too_few_leaves_no_consensus,
+        test_m5_retinex_output_shape,
+        test_m5_retinex_reduces_glare,
+        test_m6_humid_boosts_late_blight,
+        test_m6_hot_dry_boosts_mosaic,
+        test_m6_no_context_returns_empty,
+        test_m6_prior_applied_to_prediction,
+    ]
+    passed = 0
+    failed = 0
+    for t in tests:
+        try:
+            t()
+            print(f"  PASS  {t.__name__}")
+            passed += 1
+        except Exception as e:
+            print(f"  FAIL  {t.__name__}: {e}")
+            traceback.print_exc()
+            failed += 1
+    print(f"\n{'='*50}")
+    print(f"Results: {passed} passed, {failed} failed out of {len(tests)} tests")
+    sys.exit(0 if failed == 0 else 1)

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from fieldguard.schemas import SensorContext
+from ai.advisory.schemas import SensorContext
 
 
 GENERIC_PRECAUTIONS = [

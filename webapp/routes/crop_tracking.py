@@ -6,8 +6,8 @@ matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 
 from flask import Blueprint, render_template, session, jsonify, request, flash, redirect, url_for
-from models import UserCrop, CropLog, CropStandard
-from extensions import db
+from webapp.models import UserCrop, CropLog, CropStandard
+from webapp.extensions import db
 
 crop_tracking_bp = Blueprint("crop_tracking", __name__, template_folder="templates", static_folder="static")
 

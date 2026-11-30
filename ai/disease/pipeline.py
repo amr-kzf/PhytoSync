@@ -1,0 +1,235 @@
+"""Threaded two-stage multi-leaf detection and disease classification pipeline.
+
+Improvements (v2):
+  M3 — Severity index (severity_pct / grade / action) surfaced in every leaf result.
+  M4 — Crop Consensus Voting: outlier leaves whose detected crop-type contradicts the
+       field-level majority are flagged with a consensus_warning.
+"""
+
+from __future__ import annotations
+
+import base64
+import io
+import time
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from PIL import Image, ImageDraw
+
+from ai.disease.leaf_detector import DetectedLeaf, YoloWorldLeafDetector
+
+_default_detector: YoloWorldLeafDetector | None = None
+
+
+def get_leaf_detector() -> YoloWorldLeafDetector:
+    global _default_detector
+    if _default_detector is None:
+        _default_detector = YoloWorldLeafDetector()
+    return _default_detector
+
+
+# ---------------------------------------------------------------------------
+# M4 — Crop Consensus Voting
+# ---------------------------------------------------------------------------
+def _apply_consensus_voting(results: list[dict]) -> list[dict]:
+    """
+    After classifying all leaves, detect the dominant crop type (e.g. 'Tomato')
+    and flag any leaf whose predicted crop differs from the field consensus.
+
+    A consensus is only applied when ≥ 60 % of leaves agree on the same crop
+    AND at least 3 leaves were classified (not enough data → no consensus).
+    """
+    predictions = [r.get("prediction", {}) for r in results]
+    labels = [str(p.get("label", "")) for p in predictions if p.get("label") and not p.get("error")]
+
+    if len(labels) < 3:
+        return results  # too few leaves for a reliable consensus
+
+    # Extract crop-type prefix (e.g. 'Tomato' from 'Tomato___Late_blight')
+    def _crop_of(label: str) -> str:
+        return label.split("___")[0].strip() if "___" in label else label.split()[0]
+
+    crops = [_crop_of(lbl) for lbl in labels]
+    vote = Counter(crops)
+    consensus_crop, consensus_count = vote.most_common(1)[0]
+    consensus_ratio = consensus_count / len(crops)
+
+    if consensus_ratio < 0.60:
+        return results  # no clear majority
+
+    for r in results:
+        lbl = str(r.get("prediction", {}).get("label", ""))
+        if not lbl or r.get("prediction", {}).get("error"):
+            continue
+        detected_crop = _crop_of(lbl)
+        if detected_crop != consensus_crop:
+            r["consensus_warning"] = (
+                f"⚠ Field consensus is '{consensus_crop}' "
+                f"({consensus_count}/{len(crops)} leaves). "
+                f"This leaf predicted '{detected_crop}' — possible misclassification."
+            )
+        else:
+            r["consensus_crop"] = consensus_crop
+
+    return results
+
+
+def _draw_annotations(image: Image.Image, leaf_results: list[dict]) -> str:
+    """Draw color-coded bounding boxes (green=healthy, red=diseased, gray=unclear) as base64 JPEG."""
+    annotated = image.convert("RGB").copy()
+    draw = ImageDraw.Draw(annotated)
+    for item in leaf_results:
+        x1, y1, x2, y2 = item["bbox"]
+        pred = item["prediction"]
+        label = str(pred.get("label", ""))
+        conf = float(pred.get("confidence", 0.0))
+
+        if "Non-Plant" in label or "Unclear" in label or pred.get("error"):
+            color = (148, 163, 184)
+            tag = f"#{item['leaf_index']} Unclear"
+        elif "healthy" in label.lower():
+            color = (22, 163, 74)
+            tag = f"#{item['leaf_index']} Healthy ({conf:.0%})"
+        else:
+            color = (220, 38, 38)
+            short_disease = label.split("___")[-1].replace("_", " ")
+            tag = f"#{item['leaf_index']} {short_disease} ({conf:.0%})"
+
+        draw.rectangle([x1, y1, x2, y2], outline=color, width=3)
+        text_y = max(2, y1 - 16)
+        draw.rectangle([x1, text_y, min(annotated.width, x1 + max(90, len(tag) * 7)), text_y + 16], fill=color)
+        draw.text((x1 + 3, text_y + 2), tag, fill=(255, 255, 255))
+
+    buf = io.BytesIO()
+    annotated.save(buf, format="JPEG", quality=88)
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def run_multi_leaf_pipeline(
+    image_bytes: bytes,
+    crop_filter: str | None = None,
+    max_workers: int = 4,
+    max_leaves: int = 12,
+    detector: YoloWorldLeafDetector | None = None,
+) -> dict:
+    """Detect all leaves via YOLO-World and classify each leaf concurrently in worker threads."""
+    from ai.service import predict_leaf_disease
+
+    t0 = time.perf_counter()
+    active_detector = detector or get_leaf_detector()
+
+    t_det_start = time.perf_counter()
+    detected_leaves: list[DetectedLeaf] = active_detector.detect_and_crop(image_bytes, max_leaves=max_leaves)
+    det_ms = (time.perf_counter() - t_det_start) * 1000.0
+
+    # Fallback: if YOLO-World finds 0 boxes, run single-image classification on the full frame
+    fallback_full_frame = False
+    if not detected_leaves:
+        fallback_full_frame = True
+        orig = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+        detected_leaves = [
+            DetectedLeaf(
+                index=1,
+                bbox=(0, 0, orig.width, orig.height),
+                det_confidence=1.0,
+                det_label="full_frame_fallback",
+                crop_bytes=image_bytes,
+            )
+        ]
+
+    def _classify_worker(leaf: DetectedLeaf) -> dict:
+        t_leaf = time.perf_counter()
+        pred = predict_leaf_disease(leaf.crop_bytes, crop_filter=crop_filter)
+        return {
+            "leaf_index": leaf.index,
+            "bbox": list(leaf.bbox),
+            "det_confidence": leaf.det_confidence,
+            "det_label": leaf.det_label,
+            "anomaly_score": leaf.anomaly_score,
+            "anomaly_reasons": list(leaf.anomaly_reasons),
+            "elapsed_ms": round((time.perf_counter() - t_leaf) * 1000.0, 2),
+            "crop_b64": base64.b64encode(leaf.crop_bytes).decode("ascii"),
+            "prediction": pred,
+            # M3: attach severity index computed during isolation
+            "severity": leaf.severity or {},
+        }
+
+    workers = min(max_workers, max(1, len(detected_leaves)))
+    leaf_results: list[dict] = []
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        futures = [executor.submit(_classify_worker, leaf) for leaf in detected_leaves]
+        for fut in as_completed(futures):
+            leaf_results.append(fut.result())
+
+    leaf_results.sort(key=lambda r: r["leaf_index"])
+
+    # M4: Apply field-level crop consensus voting
+    leaf_results = _apply_consensus_voting(leaf_results)
+
+    healthy_count = 0
+    diseased_count = 0
+    unclear_count = 0
+    disease_counts: dict[str, int] = {}
+
+    # M3: Aggregate severity across the field
+    severity_values: list[float] = []
+
+    for item in leaf_results:
+        lbl = str(item["prediction"].get("label", ""))
+        if "Non-Plant" in lbl or "Unclear" in lbl or item["prediction"].get("error"):
+            unclear_count += 1
+        elif "healthy" in lbl.lower():
+            healthy_count += 1
+        else:
+            diseased_count += 1
+            disease_counts[lbl] = disease_counts.get(lbl, 0) + 1
+
+        # Collect severity for field-level average
+        sev = item.get("severity", {})
+        if isinstance(sev, dict) and sev.get("severity_pct") is not None:
+            severity_values.append(float(sev["severity_pct"]))
+
+    # M3: Field-level severity summary
+    field_severity: dict = {}
+    if severity_values:
+        avg_sev = round(sum(severity_values) / len(severity_values), 1)
+        max_sev = round(max(severity_values), 1)
+        if avg_sev < 15.0:
+            field_grade = "Early"
+        elif avg_sev < 45.0:
+            field_grade = "Moderate"
+        else:
+            field_grade = "Severe"
+        field_severity = {
+            "avg_severity_pct": avg_sev,
+            "max_severity_pct": max_sev,
+            "field_grade": field_grade,
+            "leaves_analyzed": len(severity_values),
+        }
+
+    orig_image = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+    annotated_b64 = _draw_annotations(orig_image, leaf_results)
+    total_ms = (time.perf_counter() - t0) * 1000.0
+
+    triage_stats = getattr(active_detector, "last_triage_stats", {
+        "total_candidates_scanned": len(leaf_results),
+        "selected_for_ai": len(leaf_results),
+        "skipped_by_triage": 0,
+    })
+
+    return {
+        "pipeline_mode": "yolo_world_threaded_v2",
+        "fallback_full_frame": fallback_full_frame,
+        "threads_used": workers,
+        "triage": triage_stats,
+        "total_leaves_detected": len(leaf_results),
+        "healthy_count": healthy_count,
+        "diseased_count": diseased_count,
+        "unclear_count": unclear_count,
+        "disease_breakdown": disease_counts,
+        # M3: field-level severity summary
+        "field_severity": field_severity,
+        "detection_ms": round(det_ms, 2),
+        "total_ms": round(total_ms, 2),
+        "annotated_image_b64": annotated_b64,
+        "leaves": leaf_results,
+    }

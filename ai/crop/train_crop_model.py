@@ -18,7 +18,7 @@ SOIL_COLUMNS = [
     'SOIL_Well-Grained Deep Loamy Moist Soil'
 ]
 
-def train_and_save_model(csv_path="Crop_recommendation_dataset_fixed.csv", output_path="crop_app.pkl"):
+def train_and_save_model(csv_path="data/Crop_recommendation_dataset_fixed.csv", output_path="artifacts/crop_app.pkl"):
     if not os.path.exists(csv_path):
         raise FileNotFoundError(f"Dataset {csv_path} not found.")
 
