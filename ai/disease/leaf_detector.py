@@ -133,8 +133,8 @@ def _is_smooth_fruit(rgb_patch: np.ndarray, mask_patch: np.ndarray | None = None
         if perimeter > 0:
             circularity = float((4.0 * np.pi * area) / (perimeter ** 2))
 
-    if circularity > _CIRCULARITY_FRUIT_THRESHOLD:
-        return True  # definitely round → fruit
+    if circularity > 0.84:
+        return True  # near-perfect circle → fruit
 
     # ------------------------------------------------------------------
     # Signal 2: Gabor Vein Density
@@ -154,8 +154,8 @@ def _is_smooth_fruit(rgb_patch: np.ndarray, mask_patch: np.ndarray | None = None
     # ------------------------------------------------------------------
     h_patch, w_patch = rgb_patch.shape[:2]
     aspect = max(w_patch, h_patch) / (min(w_patch, h_patch) + 1e-6)
-    if aspect < _ASPECT_RATIO_MIN and circularity > 0.65:
-        return True  # square bounding-box + high circularity → fruit
+    if aspect < _ASPECT_RATIO_MIN and circularity > 0.72 and vein_density < 4.5:
+        return True  # square bounding-box + high circularity + low veins → fruit
 
     # ------------------------------------------------------------------
     # Signal 4: Original Laplacian texture + gloss (safety net)
@@ -165,6 +165,8 @@ def _is_smooth_fruit(rgb_patch: np.ndarray, mask_patch: np.ndarray | None = None
     smooth_ratio = float(np.mean(lap < 8.0))
     hsv = cv2.cvtColor(rgb_patch, cv2.COLOR_RGB2HSV)
     glossy_ratio = float(np.mean((hsv[:, :, 1][valid] < 65) & (hsv[:, :, 2][valid] > 180)))
+    if circularity > _CIRCULARITY_FRUIT_THRESHOLD and (mean_tex < 14.0 or vein_density < 3.5):
+        return True
     return (mean_tex < 11.0) or (smooth_ratio > 0.55 and glossy_ratio > 0.03)
 
 
@@ -516,16 +518,61 @@ def _opencv_split_leaves(
     image: Image.Image,
     max_leaves: int = 12,
     min_box_ratio: float = 0.003,
-    max_box_ratio: float = 0.35,
+    max_box_ratio: float = 0.95,
 ) -> list[tuple[float, tuple[int, int, int, int], str, np.ndarray]]:
-    """Segment individual leaves using edge-carved foliage masking + local-maxima Watershed."""
+    """Segment individual leaves using edge-carved foliage masking + local-maxima Watershed.
+
+    Zoomed-in guard: if the uncarved foliage mask consists of 1-2 dominant connected
+    components (accounting for >= 75% of all foliage pixels), return them intact rather
+    than letting internal leaf veins/lesions trigger Watershed over-segmentation.
+    """
     rgb = np.array(image.convert("RGB"))
     img_h, img_w = rgb.shape[:2]
     img_area = max(1, img_w * img_h)
 
     base_mask, sep_mask = _edge_separated_foliage_mask(rgb)
-    if np.mean(base_mask > 0) < 0.05:
+    fg_pixels = int(np.sum(base_mask > 0))
+    if fg_pixels / img_area < 0.05:
         return []
+
+    # Check whether this is a zoomed-in 1- or 2-leaf shot before carving internal veins
+    n_cc, cc_labels, cc_stats, _ = cv2.connectedComponentsWithStats(base_mask, connectivity=8)
+    if n_cc > 1:
+        # Sort non-background components by pixel area descending
+        comp_areas = sorted(
+            ((int(cc_stats[i, cv2.CC_STAT_AREA]), i) for i in range(1, n_cc)),
+            reverse=True,
+        )
+        major_comps = [(area, idx) for area, idx in comp_areas if (area / img_area) >= 0.08]
+        if 1 <= len(major_comps) <= 2:
+            major_sum = sum(area for area, _ in major_comps)
+            if major_sum / max(1, fg_pixels) >= 0.72:
+                zoomed_candidates: list[tuple[float, tuple[int, int, int, int], str, np.ndarray]] = []
+                for area, idx in major_comps:
+                    x1 = int(cc_stats[idx, cv2.CC_STAT_LEFT])
+                    y1 = int(cc_stats[idx, cv2.CC_STAT_TOP])
+                    bw = int(cc_stats[idx, cv2.CC_STAT_WIDTH])
+                    bh = int(cc_stats[idx, cv2.CC_STAT_HEIGHT])
+                    x2, y2 = x1 + bw, y1 + bh
+                    ratio = (bw * bh) / img_area
+                    if ratio < min_box_ratio or ratio > max_box_ratio or bw < 28 or bh < 28:
+                        continue
+                    comp_mask = (cc_labels == idx).astype(np.uint8) * 255
+                    patch_rgb = rgb[y1:y2, x1:x2]
+                    patch_mask = comp_mask[y1:y2, x1:x2]
+                    if _is_smooth_fruit(patch_rgb, patch_mask):
+                        continue
+                    solidity = float(np.mean(patch_mask > 0))
+                    is_dead_leaf = _is_dead_foliage_valid(patch_rgb, patch_mask)
+                    px, py = max(4, int(bw * 0.06)), max(4, int(bh * 0.06))
+                    cx1, cy1 = max(0, x1 - px), max(0, y1 - py)
+                    cx2, cy2 = min(img_w, x2 + px), min(img_h, y2 + py)
+                    crop_mask = comp_mask[cy1:cy2, cx1:cx2]
+                    score = round(min(0.96, 0.55 + 0.4 * solidity), 4)
+                    lbl = "cv_dead_leaf" if is_dead_leaf else "cv_zoomed_leaf"
+                    zoomed_candidates.append((score, (cx1, cy1, cx2, cy2), lbl, crop_mask))
+                if zoomed_candidates:
+                    return zoomed_candidates
 
     # Distance transform on edge-carved mask so each leaf has its own distance peak
     dist = cv2.distanceTransform(sep_mask, cv2.DIST_L2, 5)
@@ -600,7 +647,7 @@ class YoloWorldLeafDetector:
         conf_threshold: float = 0.04,
         iou_threshold: float = 0.45,
         min_box_ratio: float = 0.008,
-        max_box_ratio: float = 0.45,
+        max_box_ratio: float = 0.95,
         pad_ratio: float = 0.06,
         isolate_background: bool = True,
     ) -> None:
@@ -678,15 +725,29 @@ class YoloWorldLeafDetector:
 
                 candidates.append((conf, (cx1, cy1, cx2, cy2), label, None))
 
-        if len(candidates) < 3:
+        if len(candidates) == 0:
             cv_candidates = _opencv_split_leaves(
                 image,
                 max_leaves=max_leaves,
                 min_box_ratio=0.003,
-                max_box_ratio=min(0.35, self.max_box_ratio),
+                max_box_ratio=self.max_box_ratio,
             )
             if cv_candidates:
                 candidates = cv_candidates
+        elif len(candidates) == 1:
+            # Only split if YOLO-World boxed an entire dense multi-leaf canopy (> 70% of frame)
+            # AND OpenCV clearly sees multiple distinct leaves (not a single zoomed-in leaf).
+            _, (bx1, by1, bx2, by2), _, _ = candidates[0]
+            single_ratio = ((bx2 - bx1) * (by2 - by1)) / img_area
+            if single_ratio > 0.70:
+                cv_candidates = _opencv_split_leaves(
+                    image,
+                    max_leaves=max_leaves,
+                    min_box_ratio=0.003,
+                    max_box_ratio=self.max_box_ratio,
+                )
+                if len(cv_candidates) >= 3:
+                    candidates = cv_candidates
 
         ranked = _rank_candidates_by_anomaly(image, candidates)
         total_scanned = len(ranked)

@@ -14,10 +14,12 @@ import cv2
 
 sys.path.insert(0, ".")
 
+from PIL import Image
 from ai.disease.leaf_detector import (
     _is_smooth_fruit,
     _is_dead_foliage_valid,
     _apply_retinex,
+    _opencv_split_leaves,
     compute_severity_index,
 )
 from ai.disease.pipeline import _apply_consensus_voting
@@ -230,6 +232,47 @@ def test_m6_prior_applied_to_prediction():
     assert result["confidence"] >= 0.60, "Late Blight confidence should not decrease in humid conditions"
 
 
+def test_zoomed_in_single_leaf_not_shredded():
+    """A zoomed-in single large leaf with internal veins/lesions must stay 1 leaf, not ~9 pieces."""
+    rng = np.random.default_rng(10)
+    img = np.full((320, 320, 3), (220, 220, 220), dtype=np.uint8)
+    leaf_tex = rng.integers(-14, 15, (320, 320, 3))
+    pts = np.array([[40, 160], [110, 40], [220, 50], [285, 160], [215, 275], [105, 270]], np.int32)
+    mask = np.zeros((320, 320), dtype=np.uint8)
+    cv2.fillPoly(mask, [pts], 255)
+    leaf_fill = np.clip(np.full((320, 320, 3), (55, 130, 48)) + leaf_tex, 0, 255).astype(np.uint8)
+    img[mask > 0] = leaf_fill[mask > 0]
+    # Draw strong midrib & lateral veins inside the leaf that used to trigger Canny + Watershed
+    cv2.line(img, (45, 160), (280, 160), (140, 175, 110), 4)
+    for x in range(80, 250, 35):
+        cv2.line(img, (x, 160), (x + 25, 90), (135, 170, 105), 3)
+        cv2.line(img, (x, 160), (x + 25, 230), (135, 170, 105), 3)
+    # Add a diseased spot inside the leaf
+    cv2.circle(img, (170, 120), 22, (120, 75, 45), -1)
+
+    cands = _opencv_split_leaves(Image.fromarray(img))
+    assert len(cands) == 1, f"Expected 1 intact zoomed-in leaf, got {len(cands)} sections"
+
+
+def test_zoomed_in_two_leaves_kept_intact():
+    """A zoomed-in photo with 2 separate large leaves must return 2 leaves, not shred them."""
+    rng = np.random.default_rng(20)
+    img = np.full((320, 400, 3), (220, 220, 220), dtype=np.uint8)
+    leaf_tex = rng.integers(-14, 15, (320, 400, 3))
+    pts1 = np.array([[20, 160], [70, 50], [150, 60], [180, 160], [140, 265], [65, 260]], np.int32)
+    pts2 = np.array([[220, 160], [265, 55], [345, 65], [385, 160], [340, 265], [260, 260]], np.int32)
+    mask = np.zeros((320, 400), dtype=np.uint8)
+    cv2.fillPoly(mask, [pts1, pts2], 255)
+    leaf_fill = np.clip(np.full((320, 400, 3), (58, 132, 49)) + leaf_tex, 0, 255).astype(np.uint8)
+    img[mask > 0] = leaf_fill[mask > 0]
+    # Internal veins on both leaves
+    cv2.line(img, (25, 160), (175, 160), (130, 165, 100), 3)
+    cv2.line(img, (225, 160), (380, 160), (130, 165, 100), 3)
+
+    cands = _opencv_split_leaves(Image.fromarray(img))
+    assert len(cands) == 2, f"Expected 2 intact zoomed-in leaves, got {len(cands)} sections"
+
+
 if __name__ == "__main__":
     import traceback
     tests = [
@@ -250,6 +293,8 @@ if __name__ == "__main__":
         test_m6_hot_dry_boosts_mosaic,
         test_m6_no_context_returns_empty,
         test_m6_prior_applied_to_prediction,
+        test_zoomed_in_single_leaf_not_shredded,
+        test_zoomed_in_two_leaves_kept_intact,
     ]
     passed = 0
     failed = 0
