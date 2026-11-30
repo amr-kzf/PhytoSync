@@ -1,0 +1,47 @@
+1. Environment & Local Dependencies
+Created a Python 3.15.2 virtual environment at .venv/.
+Installed all packages from requirements.txt except h5py (which failed to build on Python 3.15 due to missing system HDF5 and is only used in legacy_reference.py).
+Installed ultralytics, opencv-python, and clip (from GitHub archive, along with ftfy, regex, tqdm, wcwidth, colorama).
+Downloaded local zero-shot detection weights:
+artifacts/yolov8s-worldv2.pt (24.7 MB)
+weights/clip/ViT-B-32.pt (338 MB)
+2. Codebase Reorganization (AI / Webapp / API / Data Separation)
+
+Reorganized the flat root layout into clean, decoupled packages and removed the obsolete model/, utils/ (including utils/disease_model.py), and fieldguard/ directories:
+
+ai/ (All ML, CV, and Advisory Logic)
+ai/disease/ — Moved predict.py, train.py, evaluate.py, gradcam.py, prepare_plantvillage.py, prepare_plantdoc.py, and legacy_reference.py from model/. Updated internal imports in evaluate.py and predict.py.
+ai/crop/ — Moved prediction_model.py, train_crop_model.py, and water_requirements.py from utils/. Updated dataset and pickle paths in prediction_model.py and train_crop_model.py to use data/Crop_recommendation_dataset_fixed.csv and artifacts/crop_app.pkl.
+ai/advisory/ — Moved schemas.py, advisory.py, and image_quality.py from fieldguard/. Updated imports in advisory.py.
+ai/service.py — Created a unified facade (get_active_predictor, get_predictor_status, predict_leaf_disease, predict_multi_leaf_pipeline, crop recommendation, and advisory helpers) to eliminate duplicate predictor-loading code between Flask and FastAPI.
+api/ (Standalone FastAPI Service)
+Moved fieldguard/main.py to api/main.py and updated it to delegate to ai.service and ai.advisory.schemas.
+webapp/ (Flask Web Application)
+Moved app.py, config.py, extensions.py, models.py, localization.py, templates/, and static/ into webapp/.
+Moved blueprints into webapp/routes/ (auth.py, chatbot.py, community.py, crop_prediction.py, crop_tracking.py, disease_detection.py), web helpers into webapp/utils/ (answer_validator.py, avtar.py, mailer.py), and seeders into webapp/seed/ (seed_crops.py, seed_demo_data.py).
+Updated all internal imports and kept a thin root app.py (from webapp.app import app, db) so python app.py continues to work.
+data/
+Moved Crop_recommendation_dataset_fixed.csv to data/Crop_recommendation_dataset_fixed.csv.
+tests/
+Updated imports and @patch(...) targets in test_advisory.py, test_biogrow_merged.py, test_chatbot.py, test_full_platform.py, and test_localization.py.
+3. Local Flow Inspector Subtool
+
+Created ai/disease/inspect_flow.py (python -m ai.disease.inspect_flow --image <path>), a local, API-free diagnostic tool with two integrated modes:
+
+Single-Image Deep Inspection (inspect_image_flow):
+Logs RGB/HSV statistics, model parameter counts, 5-view TTA tensor stats/margins/entropy, Top-10 raw logits & softmax probabilities, all 9 CNN features[0..8] block shapes/means/stds/sparsities, Top-8 final-block channels, Top-1 & Top-2 Grad-CAM maps, and Quality Gate PASS/FAIL checks.
+Saves 4 multi-panel plots (_flow_dashboard.png, _signal_and_logits.png, _cnn_layers.png, _internals.png) plus _flow.log and _flow_log.json.
+Multi-Leaf Pipeline Inspection (--multi-leaf, inspect_multi_leaf_flow):
+Runs both the single-image deep inspection and the multi-leaf pipeline, saving _multileaf_annotated.jpg, _multileaf_overview.png (health summary + per-leaf confidence & thread latency), _multileaf_crops.png (cropped leaf gallery with detection & classification confidence), _multileaf.log, and _multileaf_log.json.
+4. Multi-Leaf Detection, Deep Isolation & Threaded Pipeline
+ai/disease/leaf_detector.py:
+Built YoloWorldLeafDetector with thread-safe lazy loading of yolov8s-worldv2.pt and fruit-prompt filtering.
+Added _foliage_mask_lab_hsv, _edge_separated_foliage_mask (Canny edges on LAB L/a*), and _opencv_split_leaves (local-maxima Watershed) to separate individual overlapping leaves when YOLO-World finds < 3 individual leaf boxes, plus _is_smooth_fruit to filter smooth glossy fruits.
+Added isolate_leaf_on_solid_bg using mask-seeded GrabCut, largest-component filtering, CLAHE lighting normalization, and centering on a 256×256 neutral gray studio background (176, 178, 174).
+Added _score_leaf_features and _rank_candidates_by_anomaly (Anomaly & Outlier Triage) to score all candidate leaves on chlorosis, necrosis, powdery patches, texture, and canopy outlier distance, sending only the Top-K most suspicious leaves to the classifier.
+ai/disease/pipeline.py:
+Built run_multi_leaf_pipeline using ThreadPoolExecutor to classify selected leaf crops concurrently, track triage counts, aggregate healthy/diseased/unclear stats, and render color-coded bounding-box annotations.
+Wired predict_multi_leaf_pipeline into ai/service.py.
+5. Verification Status
+After reorganization: 34/37 tests passed (test_advisory, test_biogrow_merged, test_full_platform, test_localization passed; 3 pre-existing errors in test_chatbot.py).
+After all edits: tests.test_advisory + tests.test_biogrow_merged passed (11/11 OK), and inspect_flow.py --multi-leaf was verified end-to-end on synthetic and real uploaded tomato plant images.
