@@ -610,7 +610,7 @@ def inspect_multi_leaf_flow(
     output_dir: str | Path = "artifacts/flow_debug",
     crop_filter: str | None = None,
     max_workers: int = 4,
-    max_leaves: int = 12,
+    max_leaves: int = 9,
     show: bool = False,
 ) -> dict:
     """Run the YOLO-World + threaded multi-leaf pipeline locally, log phases, and save plots."""
@@ -658,16 +658,21 @@ def inspect_multi_leaf_flow(
     )
     log(f"  - Detection Time : {result['detection_ms']:.1f} ms")
 
-    log(f"\n[Stage 2: Threaded Leaf Classification ({result['threads_used']} workers)]")
+    log(f"\n[Stage 2: Threaded Dual-View Classification ({result['threads_used']} workers, {result.get('total_cuts_classified', len(result['leaves']))} cuts)]")
     for leaf in result["leaves"]:
         pred = leaf["prediction"]
         lbl = pred.get("label", "Error")
         conf = float(pred.get("confidence", 0.0))
         anom = float(leaf.get("anomaly_score", 0.0))
         reasons = ",".join(leaf.get("anomaly_reasons", []))
+        dv = leaf.get("dual_view") or {}
+        rel = dv.get("relation", "solid_only")
+        s_lbl = str(dv.get("solid_label", "")).split("___")[-1]
+        n_lbl = str(dv.get("natural_label", "") or "").split("___")[-1]
         log(
             f"  - Leaf #{leaf['leaf_index']:<2d} anomaly={anom:.2f} [{reasons}] det={leaf['det_confidence']:.2%} "
-            f"time={leaf['elapsed_ms']:.1f}ms -> {lbl} ({conf:.2%})"
+            f"time={leaf['elapsed_ms']:.1f}ms | solid={s_lbl}({dv.get('solid_confidence', 0.0):.0%}) "
+            f"nat={n_lbl}({dv.get('natural_confidence', 0.0):.0%}) [{rel}] -> FINAL: {lbl} ({conf:.2%})"
         )
 
     log("\n[Stage 3: Plant Health Summary]")
@@ -731,27 +736,67 @@ def inspect_multi_leaf_flow(
     overview_path = out_dir / f"{stem}_multileaf_overview.png"
     fig1.savefig(overview_path, bbox_inches="tight")
 
-    # Plot 2: Cropped leaves grid
+    # Plot 2: Dual-View Cropped leaves grid (Solid + Natural side-by-side -> up to 18 cuts)
     n_leaves = len(result["leaves"])
-    cols = min(4, max(1, n_leaves))
-    rows = max(1, (n_leaves + cols - 1) // cols)
-    fig2, axes2 = plt.subplots(rows, cols, figsize=(3.6 * cols, 3.6 * rows), dpi=130)
-    fig2.suptitle(f"Cropped Leaves Fed to Classifier Threads — {img_path.name}", fontsize=12.5, fontweight="bold")
-    axes_flat = np.atleast_1d(axes2).ravel()
-    for i, ax in enumerate(axes_flat):
-        if i < n_leaves:
-            leaf = result["leaves"][i]
-            if leaf.get("crop_b64"):
-                crop_img = Image.open(io.BytesIO(base64.b64decode(leaf["crop_b64"]))).convert("RGB")
-            else:
-                x1, y1, x2, y2 = leaf["bbox"]
-                crop_img = orig_image.crop((x1, y1, x2, y2))
-            pred = leaf["prediction"]
-            short_lbl = str(pred.get("label", "")).split("___")[-1].replace("_", " ")
-            conf = float(pred.get("confidence", 0.0))
-            ax.imshow(crop_img)
-            ax.set_title(f"Leaf #{leaf['leaf_index']} (det {leaf['det_confidence']:.0%})\n{short_lbl} ({conf:.1%})", fontsize=8.5)
-        ax.axis("off")
+    has_natural = any(bool(l.get("natural_crop_b64")) for l in result["leaves"])
+    if has_natural:
+        pair_cols = min(3, max(1, n_leaves))
+        cols = pair_cols * 2
+        rows = max(1, (n_leaves + pair_cols - 1) // pair_cols)
+        fig2, axes2 = plt.subplots(rows, cols, figsize=(3.1 * cols, 3.5 * rows), dpi=130)
+        fig2.suptitle(
+            f"Dual-View Leaf Cuts (Solid + Natural = {result.get('total_cuts_classified', n_leaves * 2)} cuts) — {img_path.name}",
+            fontsize=12.5,
+            fontweight="bold",
+        )
+        axes_flat = np.atleast_1d(axes2).ravel()
+        for i, ax in enumerate(axes_flat):
+            leaf_idx = i // 2
+            is_nat = (i % 2) == 1
+            if leaf_idx < n_leaves:
+                leaf = result["leaves"][leaf_idx]
+                dv = leaf.get("dual_view") or {}
+                pred = leaf["prediction"]
+                if not is_nat:
+                    img_b64 = leaf.get("crop_b64")
+                    view_lbl = str(dv.get("solid_label", pred.get("label", ""))).split("___")[-1].replace("_", " ")
+                    view_conf = float(dv.get("solid_confidence", pred.get("confidence", 0.0)))
+                    title = f"Leaf #{leaf['leaf_index']} [Solid]\n{view_lbl} ({view_conf:.1%})"
+                else:
+                    img_b64 = leaf.get("natural_crop_b64") or leaf.get("crop_b64")
+                    view_lbl = str(dv.get("natural_label") or pred.get("label", "")).split("___")[-1].replace("_", " ")
+                    view_conf = float(dv.get("natural_confidence", pred.get("confidence", 0.0)))
+                    final_lbl = str(pred.get("label", "")).split("___")[-1].replace("_", " ")
+                    final_conf = float(pred.get("confidence", 0.0))
+                    title = f"Leaf #{leaf['leaf_index']} [Natural]\n{view_lbl} ({view_conf:.1%}) -> {final_lbl} ({final_conf:.0%})"
+                if img_b64:
+                    crop_img = Image.open(io.BytesIO(base64.b64decode(img_b64))).convert("RGB")
+                else:
+                    x1, y1, x2, y2 = leaf["bbox"]
+                    crop_img = orig_image.crop((x1, y1, x2, y2))
+                ax.imshow(crop_img)
+                ax.set_title(title, fontsize=8.0)
+            ax.axis("off")
+    else:
+        cols = min(4, max(1, n_leaves))
+        rows = max(1, (n_leaves + cols - 1) // cols)
+        fig2, axes2 = plt.subplots(rows, cols, figsize=(3.6 * cols, 3.6 * rows), dpi=130)
+        fig2.suptitle(f"Cropped Leaves Fed to Classifier Threads — {img_path.name}", fontsize=12.5, fontweight="bold")
+        axes_flat = np.atleast_1d(axes2).ravel()
+        for i, ax in enumerate(axes_flat):
+            if i < n_leaves:
+                leaf = result["leaves"][i]
+                if leaf.get("crop_b64"):
+                    crop_img = Image.open(io.BytesIO(base64.b64decode(leaf["crop_b64"]))).convert("RGB")
+                else:
+                    x1, y1, x2, y2 = leaf["bbox"]
+                    crop_img = orig_image.crop((x1, y1, x2, y2))
+                pred = leaf["prediction"]
+                short_lbl = str(pred.get("label", "")).split("___")[-1].replace("_", " ")
+                conf = float(pred.get("confidence", 0.0))
+                ax.imshow(crop_img)
+                ax.set_title(f"Leaf #{leaf['leaf_index']} (det {leaf['det_confidence']:.0%})\n{short_lbl} ({conf:.1%})", fontsize=8.5)
+            ax.axis("off")
 
     crops_path = out_dir / f"{stem}_multileaf_crops.png"
     fig2.tight_layout(rect=[0, 0, 1, 0.90])
@@ -769,7 +814,10 @@ def inspect_multi_leaf_flow(
     log("=" * 78)
 
     json_payload = {k: v for k, v in result.items() if k != "annotated_image_b64"}
-    json_payload["leaves"] = [{k: v for k, v in l.items() if k != "crop_b64"} for l in result["leaves"]]
+    json_payload["leaves"] = [
+        {k: v for k, v in l.items() if k not in ("crop_b64", "natural_crop_b64")}
+        for l in result["leaves"]
+    ]
     json_payload["outputs"] = {
         "annotated_image": str(annotated_path),
         "overview_plot": str(overview_path),
@@ -796,7 +844,7 @@ def main() -> None:
     parser.add_argument("--crop", default=None, help="Optional crop filter (e.g. tomato, potato, apple).")
     parser.add_argument("--multi-leaf", action="store_true", help="Run YOLO-World + threaded multi-leaf pipeline instead of single-leaf inspection.")
     parser.add_argument("--workers", type=int, default=4, help="Worker threads for multi-leaf pipeline.")
-    parser.add_argument("--max-leaves", type=int, default=12, help="Maximum leaves to crop and classify in multi-leaf mode.")
+    parser.add_argument("--max-leaves", type=int, default=9, help="Maximum leaves (each gets 2 cuts: solid + natural = 18 cuts).")
     parser.add_argument("--show", action="store_true", help="Open interactive matplotlib windows.")
     args = parser.parse_args()
     if args.multi_leaf:

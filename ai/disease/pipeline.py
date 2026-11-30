@@ -104,14 +104,120 @@ def _draw_annotations(image: Image.Image, leaf_results: list[dict]) -> str:
     return base64.b64encode(buf.getvalue()).decode("ascii")
 
 
+def _is_valid_prediction(pred: dict) -> bool:
+    lbl = str(pred.get("label", ""))
+    return bool(lbl) and ("Non-Plant" not in lbl) and ("Unclear" not in lbl) and not pred.get("error")
+
+
+def _extract_prob_map(pred: dict) -> dict[str, float]:
+    probs: dict[str, float] = {}
+    if _is_valid_prediction(pred):
+        probs[str(pred["label"])] = float(pred.get("confidence", 0.0))
+    for alt in pred.get("alternatives") or []:
+        lbl = str(alt.get("label", ""))
+        if lbl and lbl not in probs:
+            probs[lbl] = float(alt.get("confidence", 0.0))
+    return probs
+
+
+def _fuse_dual_view_predictions(
+    pred_solid: dict,
+    pred_natural: dict | None,
+    solid_weight: float = 0.60,
+    natural_weight: float = 0.40,
+) -> tuple[dict, dict]:
+    """Combine solid-background and natural-background predictions for the same leaf.
+
+    Finds the relation between both views (agreement, same-crop fusion, cross-crop conflict,
+    or single-view rescue) and produces a unified final classification.
+    """
+    from ai.advisory.advisory import precautions_for
+
+    solid_lbl = str(pred_solid.get("label", ""))
+    solid_conf = round(float(pred_solid.get("confidence", 0.0)), 4)
+
+    if not pred_natural:
+        meta = {
+            "relation": "solid_only",
+            "agreement": True,
+            "solid_label": solid_lbl,
+            "solid_confidence": solid_conf,
+            "natural_label": None,
+            "natural_confidence": 0.0,
+            "solid_weight": 1.0,
+            "natural_weight": 0.0,
+        }
+        return pred_solid, meta
+
+    nat_lbl = str(pred_natural.get("label", ""))
+    nat_conf = round(float(pred_natural.get("confidence", 0.0)), 4)
+    solid_ok = _is_valid_prediction(pred_solid)
+    nat_ok = _is_valid_prediction(pred_natural)
+
+    if not solid_ok and not nat_ok:
+        relation = "both_unclear"
+        final_pred = dict(pred_solid)
+    elif solid_ok and not nat_ok:
+        relation = "solid_only_fallback"
+        final_pred = dict(pred_solid)
+        final_pred["confidence"] = round(solid_conf * 0.92, 4)
+    elif nat_ok and not solid_ok:
+        relation = "natural_only_rescue"
+        final_pred = dict(pred_natural)
+        final_pred["confidence"] = round(nat_conf * 0.90, 4)
+    else:
+        # Both views produced valid plant predictions
+        p_solid = _extract_prob_map(pred_solid)
+        p_nat = _extract_prob_map(pred_natural)
+        all_labels = set(p_solid) | set(p_nat)
+        fused_scores = {
+            lbl: solid_weight * p_solid.get(lbl, 0.0) + natural_weight * p_nat.get(lbl, 0.0)
+            for lbl in all_labels
+        }
+        ranked = sorted(fused_scores.items(), key=lambda kv: kv[1], reverse=True)
+        best_lbl, best_score = ranked[0]
+
+        if solid_lbl == nat_lbl:
+            relation = "consensus_agreement"
+            # Agreement between solid & natural cuts boosts confidence cleanly
+            final_conf = round(min(0.99, best_score + 0.05), 4)
+        else:
+            crop_solid = solid_lbl.split("___")[0].strip()
+            crop_nat = nat_lbl.split("___")[0].strip()
+            relation = "same_crop_disease_fusion" if crop_solid == crop_nat else "cross_crop_conflict"
+            final_conf = round(min(0.99, best_score), 4)
+
+        base = pred_solid if best_lbl == solid_lbl else (pred_natural if best_lbl == nat_lbl else pred_solid)
+        final_pred = dict(base)
+        final_pred["label"] = best_lbl
+        final_pred["confidence"] = final_conf
+        final_pred["alternatives"] = [
+            {"label": lbl, "confidence": round(sc, 4)}
+            for lbl, sc in ranked[1:5]
+        ]
+        final_pred["precautions"] = precautions_for(best_lbl)
+
+    meta = {
+        "relation": relation,
+        "agreement": bool(solid_ok and nat_ok and solid_lbl == nat_lbl),
+        "solid_label": solid_lbl,
+        "solid_confidence": solid_conf,
+        "natural_label": nat_lbl,
+        "natural_confidence": nat_conf,
+        "solid_weight": solid_weight,
+        "natural_weight": natural_weight,
+    }
+    return final_pred, meta
+
+
 def run_multi_leaf_pipeline(
     image_bytes: bytes,
     crop_filter: str | None = None,
     max_workers: int = 4,
-    max_leaves: int = 12,
+    max_leaves: int = 9,
     detector: YoloWorldLeafDetector | None = None,
 ) -> dict:
-    """Detect all leaves via YOLO-World and classify each leaf concurrently in worker threads."""
+    """Detect up to 9 leaves (18 dual-view cuts: 9 solid-bg + 9 natural-bg) and fuse each pair."""
     from ai.service import predict_leaf_disease
 
     t0 = time.perf_counter()
@@ -138,7 +244,13 @@ def run_multi_leaf_pipeline(
 
     def _classify_worker(leaf: DetectedLeaf) -> dict:
         t_leaf = time.perf_counter()
-        pred = predict_leaf_disease(leaf.crop_bytes, crop_filter=crop_filter)
+        pred_solid = predict_leaf_disease(leaf.crop_bytes, crop_filter=crop_filter)
+        pred_natural = (
+            predict_leaf_disease(leaf.natural_crop_bytes, crop_filter=crop_filter)
+            if leaf.natural_crop_bytes
+            else None
+        )
+        fused_pred, dual_meta = _fuse_dual_view_predictions(pred_solid, pred_natural)
         return {
             "leaf_index": leaf.index,
             "bbox": list(leaf.bbox),
@@ -148,7 +260,13 @@ def run_multi_leaf_pipeline(
             "anomaly_reasons": list(leaf.anomaly_reasons),
             "elapsed_ms": round((time.perf_counter() - t_leaf) * 1000.0, 2),
             "crop_b64": base64.b64encode(leaf.crop_bytes).decode("ascii"),
-            "prediction": pred,
+            "natural_crop_b64": (
+                base64.b64encode(leaf.natural_crop_bytes).decode("ascii")
+                if leaf.natural_crop_bytes
+                else ""
+            ),
+            "prediction": fused_pred,
+            "dual_view": dual_meta,
             # M3: attach severity index computed during isolation
             "severity": leaf.severity or {},
         }
@@ -216,12 +334,23 @@ def run_multi_leaf_pipeline(
         "skipped_by_triage": 0,
     })
 
+    relation_counts = Counter(
+        (item.get("dual_view") or {}).get("relation", "solid_only")
+        for item in leaf_results
+    )
+    total_cuts_classified = sum(
+        2 if item.get("natural_crop_b64") else 1
+        for item in leaf_results
+    )
+
     return {
-        "pipeline_mode": "yolo_world_threaded_v2",
+        "pipeline_mode": "yolo_world_threaded_v2_dual_view",
         "fallback_full_frame": fallback_full_frame,
         "threads_used": workers,
         "triage": triage_stats,
         "total_leaves_detected": len(leaf_results),
+        "total_cuts_classified": total_cuts_classified,
+        "dual_view_relations": dict(relation_counts),
         "healthy_count": healthy_count,
         "diseased_count": diseased_count,
         "unclear_count": unclear_count,

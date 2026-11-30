@@ -53,6 +53,8 @@ class DetectedLeaf:
     anomaly_reasons: tuple[str, ...] = ()
     # M3 — Severity index computed at isolation time
     severity: dict | None = None
+    # Dual-view: original crop with natural field background
+    natural_crop_bytes: bytes = b""
 
 
 def _foliage_mask_lab_hsv(rgb: np.ndarray) -> np.ndarray:
@@ -678,8 +680,8 @@ class YoloWorldLeafDetector:
                 model.set_classes(self.prompts)
                 self._model = model
 
-    def detect_and_crop(self, image_bytes: bytes, max_leaves: int = 12) -> list[DetectedLeaf]:
-        """Detect individual leaves, isolate each on a solid studio background, and return JPEG crops."""
+    def detect_and_crop(self, image_bytes: bytes, max_leaves: int = 9) -> list[DetectedLeaf]:
+        """Detect individual leaves, produce dual cuts (solid-bg + natural-bg) per leaf (up to 18 total cuts)."""
         self._load()
         image = Image.open(io.BytesIO(image_bytes)).convert("RGB")
         img_w, img_h = image.size
@@ -760,17 +762,23 @@ class YoloWorldLeafDetector:
 
         detected: list[DetectedLeaf] = []
         for idx, (conf, bbox, label, leaf_mask, anomaly_score, anomaly_reasons) in enumerate(selected, start=1):
-            crop = image.crop(bbox)
-            if self.isolate_background:
-                crop = isolate_leaf_on_solid_bg(crop, leaf_mask=leaf_mask)
+            natural_crop = image.crop(bbox)
+            nat_buf = io.BytesIO()
+            natural_crop.save(nat_buf, format="JPEG", quality=92)
+
+            solid_crop = (
+                isolate_leaf_on_solid_bg(natural_crop, leaf_mask=leaf_mask)
+                if self.isolate_background
+                else natural_crop
+            )
 
             # M3: Compute disease severity on the isolated crop
-            crop_rgb_arr = np.array(crop.convert("RGB"))
+            crop_rgb_arr = np.array(solid_crop.convert("RGB"))
             sev_mask = _foliage_mask_lab_hsv(crop_rgb_arr)
             severity_data = compute_severity_index(crop_rgb_arr, sev_mask)
 
             buf = io.BytesIO()
-            crop.save(buf, format="JPEG", quality=92)
+            solid_crop.save(buf, format="JPEG", quality=92)
             detected.append(
                 DetectedLeaf(
                     index=idx,
@@ -778,6 +786,7 @@ class YoloWorldLeafDetector:
                     det_confidence=round(conf, 4),
                     det_label=label,
                     crop_bytes=buf.getvalue(),
+                    natural_crop_bytes=nat_buf.getvalue(),
                     anomaly_score=anomaly_score,
                     anomaly_reasons=anomaly_reasons,
                     severity=severity_data,

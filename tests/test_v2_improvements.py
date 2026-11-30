@@ -22,7 +22,7 @@ from ai.disease.leaf_detector import (
     _opencv_split_leaves,
     compute_severity_index,
 )
-from ai.disease.pipeline import _apply_consensus_voting
+from ai.disease.pipeline import _apply_consensus_voting, _fuse_dual_view_predictions
 from ai.service import FieldContext, compute_disease_prior
 
 
@@ -273,6 +273,47 @@ def test_zoomed_in_two_leaves_kept_intact():
     assert len(cands) == 2, f"Expected 2 intact zoomed-in leaves, got {len(cands)} sections"
 
 
+def test_dual_view_agreement_boosts_confidence():
+    """When solid and natural cuts agree on the same label, relation='consensus_agreement' and confidence rises."""
+    p_solid = {"label": "Tomato___Late_blight", "confidence": 0.78, "alternatives": []}
+    p_nat = {"label": "Tomato___Late_blight", "confidence": 0.72, "alternatives": []}
+    fused, meta = _fuse_dual_view_predictions(p_solid, p_nat)
+    assert meta["relation"] == "consensus_agreement"
+    assert meta["agreement"] is True
+    assert fused["label"] == "Tomato___Late_blight"
+    assert fused["confidence"] > 0.78
+
+
+def test_dual_view_probability_fusion_resolves_disagreement():
+    """When solid and natural disagree, weighted probability fusion picks the strongest combined hypothesis."""
+    p_solid = {
+        "label": "Tomato___Early_blight",
+        "confidence": 0.48,
+        "alternatives": [{"label": "Tomato___Late_blight", "confidence": 0.45}],
+    }
+    p_nat = {
+        "label": "Tomato___Late_blight",
+        "confidence": 0.80,
+        "alternatives": [{"label": "Tomato___Early_blight", "confidence": 0.10}],
+    }
+    fused, meta = _fuse_dual_view_predictions(p_solid, p_nat)
+    assert meta["relation"] == "same_crop_disease_fusion"
+    assert meta["agreement"] is False
+    # Late_blight = 0.6*0.45 + 0.4*0.80 = 0.59 > Early_blight = 0.6*0.48 + 0.4*0.10 = 0.328
+    assert fused["label"] == "Tomato___Late_blight"
+    assert abs(fused["confidence"] - 0.59) < 1e-3
+
+
+def test_dual_view_natural_rescue_when_solid_unclear():
+    """If GrabCut solid cut fails Quality Gate (Unclear), natural cut rescues the classification."""
+    p_solid = {"label": "Non-Plant / Unclear Image", "confidence": 0.0, "alternatives": []}
+    p_nat = {"label": "Tomato___Late_blight", "confidence": 0.82, "alternatives": []}
+    fused, meta = _fuse_dual_view_predictions(p_solid, p_nat)
+    assert meta["relation"] == "natural_only_rescue"
+    assert fused["label"] == "Tomato___Late_blight"
+    assert fused["confidence"] > 0.70
+
+
 if __name__ == "__main__":
     import traceback
     tests = [
@@ -295,6 +336,9 @@ if __name__ == "__main__":
         test_m6_prior_applied_to_prediction,
         test_zoomed_in_single_leaf_not_shredded,
         test_zoomed_in_two_leaves_kept_intact,
+        test_dual_view_agreement_boosts_confidence,
+        test_dual_view_probability_fusion_resolves_disagreement,
+        test_dual_view_natural_rescue_when_solid_unclear,
     ]
     passed = 0
     failed = 0
