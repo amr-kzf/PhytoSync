@@ -16,11 +16,14 @@ sys.path.insert(0, ".")
 
 from PIL import Image
 from ai.disease.leaf_detector import (
+    _analyze_fruit_metrics,
     _is_smooth_fruit,
     _is_dead_foliage_valid,
     _apply_retinex,
     _opencv_split_leaves,
     compute_severity_index,
+    compute_severity_masks,
+    isolate_leaf_on_solid_bg,
 )
 from ai.disease.pipeline import _apply_consensus_voting, _fuse_dual_view_predictions
 from ai.service import FieldContext, compute_disease_prior
@@ -312,6 +315,21 @@ def test_dual_view_natural_rescue_when_solid_unclear():
     assert meta["relation"] == "natural_only_rescue"
     assert fused["label"] == "Tomato___Late_blight"
     assert fused["confidence"] > 0.70
+
+
+def test_isolation_return_intermediates_and_fruit_metrics():
+    """isolate_leaf_on_solid_bg(..., return_intermediates=True) & _analyze_fruit_metrics expose phase data."""
+    rng = np.random.default_rng(77)
+    arr = np.clip(np.full((80, 80, 3), (60, 130, 50)) + rng.integers(-12, 13, (80, 80, 3)), 0, 255).astype(np.uint8)
+    solid_img, inter = isolate_leaf_on_solid_bg(Image.fromarray(arr), return_intermediates=True)
+    assert solid_img.size == (256, 256)
+    for k in ("original_rgb", "retinex_rgb", "initial_mask", "grabcut_mask", "balanced_rgb", "solid_rgb"):
+        assert k in inter
+    m = _analyze_fruit_metrics(arr)
+    for k in ("is_fruit", "reason", "circularity", "vein_density", "aspect_ratio"):
+        assert k in m
+    sev_m = compute_severity_masks(np.array(solid_img), np.full((256, 256), 255, dtype=np.uint8))
+    assert set(sev_m.keys()) == {"valid", "necrotic_ab", "dark_necrosis", "chlorosis", "lesion_mask"}
 
 
 if __name__ == "__main__":

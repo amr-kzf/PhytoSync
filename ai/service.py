@@ -109,18 +109,22 @@ def _apply_prior_to_prediction(pred: dict, context: FieldContext | None, crop_fi
     if not priors:
         return pred
 
-    # Build weighted list from alternatives (which includes the top-1)
-    alts = list(pred.get("alternatives", []))
-    top_entry = {"label": pred["label"], "confidence": pred["confidence"]}
+    raw_label = str(pred["label"])
+    raw_confidence = round(float(pred["confidence"]), 4)
 
-    # Merge top-1 into alts if not already present
-    already_in = any(a.get("label") == pred["label"] for a in alts)
-    if not already_in:
+    # Build weighted list from copies of alternatives (and include top-1)
+    alts = [dict(a) for a in pred.get("alternatives", [])]
+    top_entry = {"label": raw_label, "confidence": raw_confidence}
+
+    if not any(a.get("label") == raw_label for a in alts):
         alts = [top_entry] + alts
 
+    multipliers_applied: dict[str, float] = {}
     for alt in alts:
-        lbl = alt.get("label", "")
+        lbl = str(alt.get("label", ""))
         multiplier = priors.get(lbl, 1.0)
+        if multiplier != 1.0:
+            multipliers_applied[lbl] = round(float(multiplier), 3)
         alt["confidence"] = round(min(1.0, float(alt["confidence"]) * multiplier), 4)
 
     alts.sort(key=lambda x: x["confidence"], reverse=True)
@@ -133,6 +137,18 @@ def _apply_prior_to_prediction(pred: dict, context: FieldContext | None, crop_fi
     pred["alternatives"] = alts[1:]
     pred["env_prior_applied"] = True
     pred["env_prior_crop"] = crop_hint
+    pred["env_prior_details"] = {
+        "raw_label": raw_label,
+        "raw_confidence": raw_confidence,
+        "post_label": new_top["label"],
+        "post_confidence": new_top["confidence"],
+        "multipliers": multipliers_applied,
+        "context": {
+            "temperature_c": context.temperature_c,
+            "humidity_pct": context.humidity_pct,
+            "rain_last_48h": context.rain_last_48h,
+        },
+    }
     return pred
 
 _official_predictor = ArtifactPredictor(

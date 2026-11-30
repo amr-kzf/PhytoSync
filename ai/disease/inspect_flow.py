@@ -1,17 +1,23 @@
 """Local, API-free diagnostic subtool to trace and visualize every phase of leaf disease detection.
 
-Generates:
-  1. <stem>_flow_dashboard.png   — Input, HSV foliage mask, Top-1 & Top-2 Grad-CAM, Top-10 classes, Crop mass
-  2. <stem>_signal_and_logits.png — RGB/HSV histograms, Raw logits vs Softmax, 5-view TTA probability heatmap
-  3. <stem>_cnn_layers.png        — All CNN feature blocks (0..N), layer stats, Top-8 final-block channels
-  4. <stem>_internals.png         — 5 TTA de-normalized views + Raw Top-1/Top-2 Grad-CAM maps
-  5. <stem>_leaf_crops.png        — Annotated multi-leaf image + cropped leaf snippets with confidence scores
-  6. <stem>_flow.log              — Full human-readable phase-by-phase execution log
-  7. <stem>_flow_log.json         — Structured JSON trace of all metrics and outputs
+Generates (single-leaf mode):
+  1. <stem>_flow_dashboard.png            — Input, HSV foliage mask, Top-1 Grad-CAM, Top-10 classes, Crop mass
+  2. <stem>_signal_and_logits.png         — RGB/HSV histograms, Raw logits vs Softmax, 5-view TTA heatmap
+  3. <stem>_cnn_layers.png                — All CNN feature blocks (0..N), layer stats, Top-8 final channels
+  4. <stem>_internals.png                 — 5 TTA de-normalized views + Raw Top-1/Top-2 Grad-CAM maps
+
+Generates (with --multi-leaf):
+  5. <stem>_multileaf_annotated.jpg       — Color-coded bounding boxes + M3 severity & M4 outlier tags
+  6. <stem>_multileaf_overview.png        — Overview, dual-view confidences, latency, KPI telemetry card
+  7. <stem>_multileaf_crops.png           — Side-by-side Solid vs Natural dual-view cuts (up to 18 cuts)
+  8. <stem>_multileaf_pipeline_journey.png — Funnel + timing waterfall + 6-phase per-leaf transformation strip
+  9. <stem>_multileaf_studies.png         — Triage scatter, Dual-view deltas, M4 consensus, M6 priors / margins
+ 10. <stem>_multileaf_severity_and_guards.png — M3 lesion overlays, M1 Fruit Guard boundary, M5 Retinex shifts
 
 Usage:
     python -m ai.disease.inspect_flow --image path/to/leaf.jpg
-    python -m ai.disease.inspect_flow --image path/to/plant.jpg --crop tomato --output-dir artifacts/flow_debug --show
+    python -m ai.disease.inspect_flow --image path/to/plant.jpg --crop tomato --multi-leaf
+    python -m ai.disease.inspect_flow --image path/to/plant.jpg --multi-leaf --humidity 85 --temp 21 --rain
 """
 
 from __future__ import annotations
@@ -29,8 +35,14 @@ from PIL import Image, ImageStat
 
 from ai.advisory.advisory import precautions_for
 from ai.advisory.image_quality import analyze_image_quality
+from ai.disease.flow_visualizer import (
+    save_multileaf_overview_and_crops,
+    save_pipeline_journey_figure,
+    save_severity_and_guards_figure,
+    save_studies_figure,
+)
 from ai.disease.pipeline import run_multi_leaf_pipeline
-from ai.service import get_active_predictor
+from ai.service import FieldContext, get_active_predictor
 
 
 TTA_VIEW_NAMES = [
@@ -611,9 +623,10 @@ def inspect_multi_leaf_flow(
     crop_filter: str | None = None,
     max_workers: int = 4,
     max_leaves: int = 9,
+    field_context: FieldContext | None = None,
     show: bool = False,
 ) -> dict:
-    """Run the YOLO-World + threaded multi-leaf pipeline locally, log phases, and save plots."""
+    """Run the YOLO-World + threaded multi-leaf pipeline locally, log every phase & study, and save plots."""
     import base64
     if not show:
         matplotlib.use("Agg")
@@ -645,20 +658,36 @@ def inspect_multi_leaf_flow(
         crop_filter=crop_filter,
         max_workers=max_workers,
         max_leaves=max_leaves,
+        field_context=field_context,
+        collect_diagnostics=True,
     )
 
-    log("\n[Stage 1: Leaf Detection, Anomaly Triage & Studio Cropping]")
-    log(f"  - Pipeline Mode  : {result['pipeline_mode']}")
-    log(f"  - Fallback Frame : {result['fallback_full_frame']}")
+    diag = result.get("diagnostics") or {}
     triage = result.get("triage", {})
+    rejected_cands = diag.get("rejected_candidates") or []
+
+    log("\n[Stage 1: Leaf Detection, M1 Fruit Guard, Anomaly Triage & M5/M3 Isolation]")
+    log(f"  - Pipeline Mode    : {result['pipeline_mode']}")
+    log(f"  - Detection Source : {diag.get('detection_source', 'yolo_world')} (raw YOLO boxes={diag.get('raw_yolo_boxes', '?')})")
+    log(f"  - Fallback Frame   : {result['fallback_full_frame']}")
+    log(f"  - M1 Fruit Guard   : rejected {len(rejected_cands)} non-leaf/fruit candidate(s)")
+    for r_i, rej in enumerate(rejected_cands[:10], start=1):
+        log(
+            f"      x Rejected #{r_i}: src={rej['source']} label='{rej['label']}' "
+            f"circ={rej['circularity']:.2f} vein={rej['vein_density']:.2f} reason={rej['reason']}"
+        )
     log(
-        f"  - Triage Filter  : scanned={triage.get('total_candidates_scanned', result['total_leaves_detected'])} "
+        f"  - Triage Filter    : scanned={triage.get('total_candidates_scanned', result['total_leaves_detected'])} "
         f"-> selected={triage.get('selected_for_ai', result['total_leaves_detected'])} "
         f"(skipped={triage.get('skipped_by_triage', 0)})"
     )
-    log(f"  - Detection Time : {result['detection_ms']:.1f} ms")
+    log(f"  - Detection Time   : {result['detection_ms']:.1f} ms")
 
-    log(f"\n[Stage 2: Threaded Dual-View Classification ({result['threads_used']} workers, {result.get('total_cuts_classified', len(result['leaves']))} cuts)]")
+    log(
+        f"\n[Stage 2: Threaded Dual-View Classification "
+        f"({result['threads_used']} workers, {result.get('total_cuts_classified', len(result['leaves']))} cuts, "
+        f"{result.get('classification_ms', 0.0):.1f} ms)]"
+    )
     for leaf in result["leaves"]:
         pred = leaf["prediction"]
         lbl = pred.get("label", "Error")
@@ -669,151 +698,96 @@ def inspect_multi_leaf_flow(
         rel = dv.get("relation", "solid_only")
         s_lbl = str(dv.get("solid_label", "")).split("___")[-1]
         n_lbl = str(dv.get("natural_label", "") or "").split("___")[-1]
+        sev = leaf.get("severity") or {}
+        sev_str = f"sev={sev.get('severity_pct', 0.0):.1f}%({sev.get('severity_grade', 'N/A')})" if sev else "sev=N/A"
         log(
-            f"  - Leaf #{leaf['leaf_index']:<2d} anomaly={anom:.2f} [{reasons}] det={leaf['det_confidence']:.2%} "
-            f"time={leaf['elapsed_ms']:.1f}ms | solid={s_lbl}({dv.get('solid_confidence', 0.0):.0%}) "
+            f"  - Leaf #{leaf['leaf_index']:<2d} anom={anom:.2f} [{reasons}] det={leaf['det_confidence']:.2%} "
+            f"{sev_str} t={leaf['elapsed_ms']:.1f}ms | solid={s_lbl}({dv.get('solid_confidence', 0.0):.0%}) "
             f"nat={n_lbl}({dv.get('natural_confidence', 0.0):.0%}) [{rel}] -> FINAL: {lbl} ({conf:.2%})"
         )
+        if pred.get("env_prior_applied") and isinstance(pred.get("env_prior_details"), dict):
+            ep = pred["env_prior_details"]
+            log(
+                f"      [M6 Prior] {ep.get('raw_label')} ({ep.get('raw_confidence', 0.0):.1%}) "
+                f"-> {ep.get('post_label')} ({ep.get('post_confidence', 0.0):.1%}) multipliers={ep.get('multipliers')}"
+            )
+        if leaf.get("consensus_warning"):
+            log(f"      [M4 Consensus Outlier] {leaf['consensus_warning']}")
 
-    log("\n[Stage 3: Plant Health Summary]")
-    log(f"  - Healthy        : {result['healthy_count']}")
-    log(f"  - Diseased       : {result['diseased_count']}")
-    log(f"  - Unclear        : {result['unclear_count']}")
+    consensus = result.get("consensus") or {}
+    field_sev = result.get("field_severity") or {}
+    env_summary = result.get("field_context")
+
+    log("\n[Stage 3: Field-Level Studies, M3 Severity, M4 Consensus & M6 Priors]")
+    log(f"  - Healthy          : {result['healthy_count']}")
+    log(f"  - Diseased         : {result['diseased_count']}")
+    log(f"  - Unclear          : {result['unclear_count']}")
+    log(f"  - Dual-View Rel    : {result.get('dual_view_relations', {})}")
     if result["disease_breakdown"]:
-        log("  - Breakdown      : " + ", ".join(f"{k}: {v}" for k, v in result["disease_breakdown"].items()))
-    log(f"  - Total Time     : {result['total_ms']:.1f} ms")
+        log("  - Breakdown        : " + ", ".join(f"{k}: {v}" for k, v in result["disease_breakdown"].items()))
+    if field_sev:
+        log(
+            f"  - M3 Field Severity: avg={field_sev.get('avg_severity_pct', 0.0):.1f}% "
+            f"max={field_sev.get('max_severity_pct', 0.0):.1f}% grade={field_sev.get('field_grade', 'N/A')} "
+            f"(leaves={field_sev.get('leaves_analyzed', 0)})"
+        )
+    if consensus:
+        log(
+            f"  - M4 Consensus     : reached={consensus.get('consensus_reached')} "
+            f"crop={consensus.get('consensus_crop')} ratio={consensus.get('consensus_ratio', 0.0):.1%} "
+            f"votes={consensus.get('votes')} outliers={consensus.get('outliers_count', 0)}"
+        )
+    if env_summary:
+        log(
+            f"  - M6 Env Context   : temp={env_summary.get('temperature_c')}C "
+            f"humidity={env_summary.get('humidity_pct')}% rain_48h={env_summary.get('rain_last_48h')} "
+            f"adjusted_leaves={env_summary.get('leaves_prior_adjusted')}"
+        )
+    log(
+        f"  - Timing Breakdown : detect={result.get('detection_ms', 0.0):.1f}ms | "
+        f"classify={result.get('classification_ms', 0.0):.1f}ms | "
+        f"post={result.get('postprocess_ms', 0.0):.1f}ms | total={result['total_ms']:.1f}ms"
+    )
 
     annotated_bytes = base64.b64decode(result["annotated_image_b64"])
     annotated_img = Image.open(io.BytesIO(annotated_bytes)).convert("RGB")
     annotated_path = out_dir / f"{stem}_multileaf_annotated.jpg"
     annotated_path.write_bytes(annotated_bytes)
 
-    # Plot 1: Multi-leaf overview
-    fig1 = plt.figure(figsize=(16, 9.5), dpi=130)
-    fig1.suptitle(
-        f"PhytoSync Multi-Leaf Pipeline — {img_path.name}  |  Leaves: {result['total_leaves_detected']}  "
-        f"(Healthy: {result['healthy_count']}, Diseased: {result['diseased_count']}, Unclear: {result['unclear_count']})",
-        fontsize=12.5,
-        fontweight="bold",
+    overview_path, crops_path = save_multileaf_overview_and_crops(
+        plt, result, orig_image, annotated_img, out_dir, stem, img_path.name
     )
-    gs1 = fig1.add_gridspec(2, 2, hspace=0.32, wspace=0.22)
-
-    ax_orig = fig1.add_subplot(gs1[0, 0])
-    ax_orig.imshow(orig_image)
-    ax_orig.set_title(f"1. Original Image ({orig_image.width}x{orig_image.height})")
-    ax_orig.axis("off")
-
-    ax_ann = fig1.add_subplot(gs1[0, 1])
-    ax_ann.imshow(annotated_img)
-    ax_ann.set_title(f"2. YOLO-World Detections & Status ({result['threads_used']} threads)")
-    ax_ann.axis("off")
-
-    ax_sum = fig1.add_subplot(gs1[1, 0])
-    counts = [result["healthy_count"], result["diseased_count"], result["unclear_count"]]
-    cats = ["Healthy", "Diseased", "Unclear"]
-    colors = ["#16a34a", "#dc2626", "#94a3b8"]
-    ax_sum.bar(cats, counts, color=colors)
-    ax_sum.set_title("3. Leaf Health Summary")
-    ax_sum.set_ylabel("Leaf Count")
-    for idx_s, val_s in enumerate(counts):
-        ax_sum.text(idx_s, val_s + 0.05, str(val_s), ha="center", va="bottom", fontsize=9)
-
-    ax_lat = fig1.add_subplot(gs1[1, 1])
-    leaf_labels = [f"Leaf #{l['leaf_index']}" for l in result["leaves"]]
-    leaf_confs = [float(l["prediction"].get("confidence", 0.0)) * 100 for l in result["leaves"]]
-    leaf_ms = [float(l["elapsed_ms"]) for l in result["leaves"]]
-    x_pos = np.arange(len(leaf_labels))
-    ax_lat.bar(x_pos, leaf_confs, color="#286543", label="Confidence (%)")
-    ax_lat.set_xticks(x_pos)
-    ax_lat.set_xticklabels(leaf_labels, rotation=25, ha="right", fontsize=8.5)
-    ax_lat.set_ylim(0, 108)
-    ax_lat.set_ylabel("Confidence (%)")
-    ax_lat.set_title("4. Per-Leaf Confidence & Thread Latency")
-    ax_lat_t = ax_lat.twinx()
-    ax_lat_t.plot(x_pos, leaf_ms, color="#d97706", marker="o", linewidth=1.8, label="Latency (ms)")
-    ax_lat_t.set_ylabel("Thread Time (ms)")
-
-    overview_path = out_dir / f"{stem}_multileaf_overview.png"
-    fig1.savefig(overview_path, bbox_inches="tight")
-
-    # Plot 2: Dual-View Cropped leaves grid (Solid + Natural side-by-side -> up to 18 cuts)
-    n_leaves = len(result["leaves"])
-    has_natural = any(bool(l.get("natural_crop_b64")) for l in result["leaves"])
-    if has_natural:
-        pair_cols = min(3, max(1, n_leaves))
-        cols = pair_cols * 2
-        rows = max(1, (n_leaves + pair_cols - 1) // pair_cols)
-        fig2, axes2 = plt.subplots(rows, cols, figsize=(3.1 * cols, 3.5 * rows), dpi=130)
-        fig2.suptitle(
-            f"Dual-View Leaf Cuts (Solid + Natural = {result.get('total_cuts_classified', n_leaves * 2)} cuts) — {img_path.name}",
-            fontsize=12.5,
-            fontweight="bold",
-        )
-        axes_flat = np.atleast_1d(axes2).ravel()
-        for i, ax in enumerate(axes_flat):
-            leaf_idx = i // 2
-            is_nat = (i % 2) == 1
-            if leaf_idx < n_leaves:
-                leaf = result["leaves"][leaf_idx]
-                dv = leaf.get("dual_view") or {}
-                pred = leaf["prediction"]
-                if not is_nat:
-                    img_b64 = leaf.get("crop_b64")
-                    view_lbl = str(dv.get("solid_label", pred.get("label", ""))).split("___")[-1].replace("_", " ")
-                    view_conf = float(dv.get("solid_confidence", pred.get("confidence", 0.0)))
-                    title = f"Leaf #{leaf['leaf_index']} [Solid]\n{view_lbl} ({view_conf:.1%})"
-                else:
-                    img_b64 = leaf.get("natural_crop_b64") or leaf.get("crop_b64")
-                    view_lbl = str(dv.get("natural_label") or pred.get("label", "")).split("___")[-1].replace("_", " ")
-                    view_conf = float(dv.get("natural_confidence", pred.get("confidence", 0.0)))
-                    final_lbl = str(pred.get("label", "")).split("___")[-1].replace("_", " ")
-                    final_conf = float(pred.get("confidence", 0.0))
-                    title = f"Leaf #{leaf['leaf_index']} [Natural]\n{view_lbl} ({view_conf:.1%}) -> {final_lbl} ({final_conf:.0%})"
-                if img_b64:
-                    crop_img = Image.open(io.BytesIO(base64.b64decode(img_b64))).convert("RGB")
-                else:
-                    x1, y1, x2, y2 = leaf["bbox"]
-                    crop_img = orig_image.crop((x1, y1, x2, y2))
-                ax.imshow(crop_img)
-                ax.set_title(title, fontsize=8.0)
-            ax.axis("off")
-    else:
-        cols = min(4, max(1, n_leaves))
-        rows = max(1, (n_leaves + cols - 1) // cols)
-        fig2, axes2 = plt.subplots(rows, cols, figsize=(3.6 * cols, 3.6 * rows), dpi=130)
-        fig2.suptitle(f"Cropped Leaves Fed to Classifier Threads — {img_path.name}", fontsize=12.5, fontweight="bold")
-        axes_flat = np.atleast_1d(axes2).ravel()
-        for i, ax in enumerate(axes_flat):
-            if i < n_leaves:
-                leaf = result["leaves"][i]
-                if leaf.get("crop_b64"):
-                    crop_img = Image.open(io.BytesIO(base64.b64decode(leaf["crop_b64"]))).convert("RGB")
-                else:
-                    x1, y1, x2, y2 = leaf["bbox"]
-                    crop_img = orig_image.crop((x1, y1, x2, y2))
-                pred = leaf["prediction"]
-                short_lbl = str(pred.get("label", "")).split("___")[-1].replace("_", " ")
-                conf = float(pred.get("confidence", 0.0))
-                ax.imshow(crop_img)
-                ax.set_title(f"Leaf #{leaf['leaf_index']} (det {leaf['det_confidence']:.0%})\n{short_lbl} ({conf:.1%})", fontsize=8.5)
-            ax.axis("off")
-
-    crops_path = out_dir / f"{stem}_multileaf_crops.png"
-    fig2.tight_layout(rect=[0, 0, 1, 0.90])
-    fig2.savefig(crops_path, bbox_inches="tight")
+    journey_path = save_pipeline_journey_figure(plt, result, out_dir, stem, img_path.name)
+    studies_path = save_studies_figure(plt, result, out_dir, stem, img_path.name)
+    guards_path = save_severity_and_guards_figure(plt, result, out_dir, stem, img_path.name)
 
     json_path = out_dir / f"{stem}_multileaf_log.json"
     text_log_path = out_dir / f"{stem}_multileaf.log"
 
     log("\n[Outputs Saved]")
-    log(f"  - Annotated Image : {annotated_path}")
-    log(f"  - Overview Plot   : {overview_path}")
-    log(f"  - Crops Grid Plot : {crops_path}")
-    log(f"  - Text Trace Log  : {text_log_path}")
-    log(f"  - JSON Trace Log  : {json_path}")
+    log(f"  - Annotated Image      : {annotated_path}")
+    log(f"  - Overview Plot        : {overview_path}")
+    log(f"  - Dual-View Crops Grid : {crops_path}")
+    log(f"  - Pipeline Journey Mirror: {journey_path}")
+    log(f"  - Quantitative Studies : {studies_path}")
+    log(f"  - M3/M1/M5 Guards Plot : {guards_path}")
+    log(f"  - Text Trace Log       : {text_log_path}")
+    log(f"  - JSON Trace Log       : {json_path}")
     log("=" * 78)
 
-    json_payload = {k: v for k, v in result.items() if k != "annotated_image_b64"}
+    # Strip large binary / numpy fields before saving JSON log
+    clean_diag = {
+        "detection_source": diag.get("detection_source"),
+        "raw_yolo_boxes": diag.get("raw_yolo_boxes"),
+        "rejected_count": diag.get("rejected_count", 0),
+        "rejected_candidates": [
+            {k: v for k, v in r.items() if k != "crop_rgb"}
+            for r in (diag.get("rejected_candidates") or [])
+        ],
+        "triage_candidates": diag.get("triage_candidates") or [],
+    }
+    json_payload = {k: v for k, v in result.items() if k not in ("annotated_image_b64", "diagnostics")}
+    json_payload["diagnostics"] = clean_diag
     json_payload["leaves"] = [
         {k: v for k, v in l.items() if k not in ("crop_b64", "natural_crop_b64")}
         for l in result["leaves"]
@@ -822,17 +796,14 @@ def inspect_multi_leaf_flow(
         "annotated_image": str(annotated_path),
         "overview_plot": str(overview_path),
         "crops_plot": str(crops_path),
+        "pipeline_journey_plot": str(journey_path),
+        "studies_plot": str(studies_path),
+        "severity_and_guards_plot": str(guards_path),
         "text_log": str(text_log_path),
         "json_log": str(json_path),
     }
     json_path.write_text(json.dumps(json_payload, indent=2), encoding="utf-8")
     text_log_path.write_text("\n".join(log_lines) + "\n", encoding="utf-8")
-
-    if show:
-        plt.show()
-    else:
-        plt.close(fig1)
-        plt.close(fig2)
 
     return json_payload
 
@@ -845,8 +816,20 @@ def main() -> None:
     parser.add_argument("--multi-leaf", action="store_true", help="Run YOLO-World + threaded multi-leaf pipeline instead of single-leaf inspection.")
     parser.add_argument("--workers", type=int, default=4, help="Worker threads for multi-leaf pipeline.")
     parser.add_argument("--max-leaves", type=int, default=9, help="Maximum leaves (each gets 2 cuts: solid + natural = 18 cuts).")
+    parser.add_argument("--humidity", type=float, default=None, help="M6 optional relative humidity (0-100%%) for Bayesian prior.")
+    parser.add_argument("--temp", type=float, default=None, help="M6 optional ambient temperature (C) for Bayesian prior.")
+    parser.add_argument("--rain", action="store_true", help="M6 optional flag: rainfall or heavy dew in the last 48h.")
     parser.add_argument("--show", action="store_true", help="Open interactive matplotlib windows.")
     args = parser.parse_args()
+
+    field_context = None
+    if args.humidity is not None or args.temp is not None or args.rain:
+        field_context = FieldContext(
+            temperature_c=args.temp,
+            humidity_pct=args.humidity,
+            rain_last_48h=bool(args.rain),
+        )
+
     if args.multi_leaf:
         inspect_image_flow(args.image, output_dir=args.output_dir, crop_filter=args.crop, show=False)
         inspect_multi_leaf_flow(
@@ -855,6 +838,7 @@ def main() -> None:
             crop_filter=args.crop,
             max_workers=args.workers,
             max_leaves=args.max_leaves,
+            field_context=field_context,
             show=args.show,
         )
     else:

@@ -40,29 +40,36 @@ Reorganized the flat repository layout into clean, decoupled packages and remove
 
 ---
 
-## 3. Local Flow Inspector Subtool (`ai/disease/inspect_flow.py`)
+## 3. Local Flow Inspector Subtool (`ai/disease/inspect_flow.py` & `flow_visualizer.py`)
 
-Built `ai/disease/inspect_flow.py` (`python -m ai.disease.inspect_flow --image <path>`), a local, API-free diagnostic tool with two integrated inspection modes:
+Built `ai/disease/inspect_flow.py` (`python -m ai.disease.inspect_flow --image <path>`), a local, API-free diagnostic mirror with two integrated inspection modes and optional weather prior flags (`--humidity`, `--temp`, `--rain`):
 
 1. **Single-Image Deep Inspection (`inspect_image_flow`)**:
    - Captures RGB/HSV statistics, model parameter counts, 5-view TTA tensor statistics/margins/entropy, Top-10 raw logits and softmax probabilities, all 9 CNN `features[0..8]` block shapes/means/stds/sparsities, Top-8 final-block channels, Top-1 & Top-2 Grad-CAM heatmaps, and Quality Gate PASS/FAIL checks.
    - Outputs 4 diagnostic plots (`_flow_dashboard.png`, `_signal_and_logits.png`, `_cnn_layers.png`, `_internals.png`) along with `_flow.log` and `_flow_log.json`.
 
-2. **Multi-Leaf Pipeline Inspection (`--multi-leaf`, `inspect_multi_leaf_flow`)**:
-   - Runs both the single-image deep inspection and the full multi-leaf pipeline, saving `_multileaf_annotated.jpg`, `_multileaf_overview.png` (health breakdown + per-leaf confidence & thread latency), `_multileaf_crops.png` (isolated leaf gallery with detection & classification confidence), `_multileaf.log`, and `_multileaf_log.json`.
+2. **Multi-Leaf & Dual-View Pipeline Mirror (`--multi-leaf`, `inspect_multi_leaf_flow`)**:
+   - Runs the full multi-leaf + dual-view pipeline with `collect_diagnostics=True` and generates 6 visual outputs alongside `_multileaf.log` and `_multileaf_log.json`:
+     - `_multileaf_annotated.jpg` — Color-coded bounding boxes with disease confidence, M3 severity tags, and M4 outlier markers.
+     - `_multileaf_overview.png` — Raw vs annotated views, leaf health counts, Solid vs Natural vs Fused confidence bars, thread latency, and telemetry KPI card.
+     - `_multileaf_crops.png` — Side-by-side `[SOLID]` vs `[NATURAL]` cuts matrix (up to 9 leaves = 18 cuts) with relation-colored frames.
+     - `_multileaf_pipeline_journey.png` — Gate filtering funnel, execution stage timing waterfall, and 6-phase per-leaf pixel transformation strip (`Raw -> Retinex -> LAB+HSV Mask -> GrabCut -> Solid-BG -> Natural-BG`).
+     - `_multileaf_studies.png` — Anomaly triage decision scatter, dual-view fusion delta study, M4 crop consensus vote diagram, and M6 Bayesian environmental prior shift (or Top-1/Top-2 margin sharpness).
+     - `_multileaf_severity_and_guards.png` — M3 LAB lesion overlays (chlorosis/necrosis/dark necrosis) + field severity gauge, M1 Circularity vs Gabor Vein Density boundary + rejected fruit gallery, and M5 Retinex luminance shift histograms.
 
 ---
 
-## 4. Multi-Leaf Detection, Deep Isolation & Threaded Pipeline (v1)
+## 4. Multi-Leaf Detection, Deep Isolation, Zoomed-in Guard & Dual-View Pipeline
 
 ### `ai/disease/leaf_detector.py`
-- **`YoloWorldLeafDetector`**: Thread-safe, lazy loader for `artifacts/yolov8s-worldv2.pt` with configurable prompts and fruit-label filtering (`FRUIT_PROMPT_LABELS = {"tomato fruit"}`).
-- **Edge-Guided Watershed Fallback**: `_foliage_mask_lab_hsv`, `_edge_separated_foliage_mask` (Canny edges on LAB `L*` and `a*` channels), and `_opencv_split_leaves` (local-maxima distance transform + `cv2.watershed`) to separate individual overlapping leaves when YOLO-World returns fewer than 3 leaf boxes.
-- **Deep GrabCut Studio Isolation (`isolate_leaf_on_solid_bg`)**: Uses mask-seeded `cv2.grabCut`, largest-connected-component filtering, CLAHE lightness balancing, and alpha-blended centering onto a `256×256` neutral PlantVillage-like gray studio background (`STUDIO_BG_RGB = (176, 178, 174)`).
-- **Anomaly & Outlier Triage (`_score_leaf_features`, `_rank_candidates_by_anomaly`)**: Scores every candidate leaf on chlorosis, necrosis, powdery patches, texture energy, and canopy LAB outlier distance so only the Top-K most suspicious/distinctive leaves are forwarded to EfficientNet-B0.
+- **`YoloWorldLeafDetector`**: Thread-safe, lazy loader for `artifacts/yolov8s-worldv2.pt` (`max_box_ratio=0.95`) with expanded prompts and fruit-label filtering (`FRUIT_PROMPT_LABELS = {"tomato fruit"}`).
+- **Edge-Guided Watershed & Zoomed-In Guard**: `_foliage_mask_lab_hsv`, `_edge_separated_foliage_mask`, and `_opencv_split_leaves` separate dense canopies only when `candidates == 0` or a single YOLO box covers `> 70%` of the frame with `>= 3` CV leaves. A compact-component **Zoomed-in Guard** preserves 1–2 large intact leaves (`solidity >= 0.44` when large) instead of letting internal veins shred them, while still allowing sprawling canopies (`solidity < 0.44`) into Watershed.
+- **Deep GrabCut Studio Isolation (`isolate_leaf_on_solid_bg`)**: Uses Retinex normalization + mask-seeded `cv2.grabCut`, largest-connected-component filtering, CLAHE lightness balancing, and centering onto `256×256` studio gray (`STUDIO_BG_RGB`). Supports `return_intermediates=True` for step-by-step visualization.
+- **Dual-View 18-Cut Extraction**: Each of up to `9` leaves emits both `crop_bytes` (solid-bg) and `natural_crop_bytes` (original field crop), yielding up to `18` total cuts per image.
+- **Anomaly & Outlier Triage**: Scores every candidate on chlorosis, necrosis, powdery patches, texture energy, and canopy LAB outlier distance to prioritize the top `max_leaves` for inference.
 
 ### `ai/disease/pipeline.py`
-- **`run_multi_leaf_pipeline`**: Uses `ThreadPoolExecutor` to classify isolated leaf crops concurrently, records triage statistics (`total_candidates_scanned`, `selected_for_ai`, `skipped_by_triage`), aggregates healthy/diseased/unclear counts, and renders color-coded bounding-box overlays (`_draw_annotations`).
+- **`_fuse_dual_view_predictions` & `run_multi_leaf_pipeline`**: Classifies both `[Solid]` and `[Natural]` cuts per leaf via `ThreadPoolExecutor`, finds the inter-view relation (`consensus_agreement`, `same_crop_disease_fusion`, `cross_crop_conflict`, `natural_only_rescue`, `solid_only_fallback`), applies `FieldContext` priors if supplied, runs M4 consensus voting, and returns full timing & severity summaries (`pipeline_mode: "yolo_world_threaded_v2_dual_view"`).
 - Exposed via `predict_multi_leaf_pipeline` in `ai/service.py`.
 
 ---
@@ -77,23 +84,17 @@ To solve these without retraining the CNN from scratch, six modular upgrades (**
 
 | Module | File(s) | Description |
 |---|---|---|
-| **M1 — Geometric Fruit Guard** | `ai/disease/leaf_detector.py` | Upgraded `_is_smooth_fruit` into a 4-signal filter: **Circularity Index** (`4π·Area / Perimeter² > 0.72`), **4-orientation Gabor Vein Density** (`< 2.5` with `circularity > 0.55`), **Aspect Ratio Guard** (`< 1.15` with `circularity > 0.65`), plus the original Laplacian texture + HSV glossiness check. |
+| **M1 — Geometric Fruit Guard** | `ai/disease/leaf_detector.py` | `_analyze_fruit_metrics` / `_is_smooth_fruit`: 4-signal filter using **Circularity Index** (`> 0.84`), **4-orientation Gabor Vein Density** (`< 2.5` with `circularity > 0.55`), **Aspect Ratio Guard** (`< 1.15` with `circularity > 0.72` & `vein < 4.5`), and Laplacian/glossiness checks. Exposes metrics for diagnostic auditing. |
 | **M2 — Dead/Crispy Foliage Detection** | `ai/disease/leaf_detector.py` | Expanded `DEFAULT_LEAF_PROMPTS` with `"dry dead plant leaf"`, `"brown curled diseased leaf"`, `"wilted necrotic foliage"`, and `"yellow chlorotic leaf"`. Added `_is_dead_foliage_valid` to rescue textured brown/necrotic leaves while rejecting flat dark soil and overexposed white patches, boosting their triage score in `_opencv_split_leaves`. |
-| **M3 — Disease Severity Index (%)** | `ai/disease/leaf_detector.py`, `ai/disease/pipeline.py` | Added `compute_severity_index` using LAB thresholds (reddish-brown necrosis `a* > 138`, dark necrosis `L* < 55`, chlorosis `b* > 155` & `a* >= 120`) to quantify `severity_pct`, `severity_grade` (`Early` / `Moderate` / `Severe`), `lesion_px`, `total_leaf_px`, and `action`. Aggregated across all detected leaves into `field_severity` in `run_multi_leaf_pipeline` (`pipeline_mode: "yolo_world_threaded_v2"`). |
-| **M4 — Crop Consensus Voting** | `ai/disease/pipeline.py` | Added `_apply_consensus_voting`. When ≥ 3 leaves are classified and ≥ 60% agree on the same crop prefix, leaves matching the consensus receive `consensus_crop`, while cross-crop outliers receive a `consensus_warning`. |
-| **M5 — Multi-Scale Retinex Normalization** | `ai/disease/leaf_detector.py` | Added `_apply_retinex` (`sigmas=(15.0, 80.0, 250.0)`, 70% Retinex / 30% original blend) inside `isolate_leaf_on_solid_bg` before mask extraction and CLAHE balancing to suppress sun glare and deep canopy shadows. |
-| **M6 — Environmental Bayesian Prior** | `ai/service.py` | Added `FieldContext` (`temperature_c`, `humidity_pct`, `rain_last_48h`, `region`, `extra_notes`), `compute_disease_prior`, and `_apply_prior_to_prediction`, integrated into `predict_leaf_disease(..., field_context=...)` to adjust class confidences based on field weather/humidity conditions. |
+| **M3 — Disease Severity Index (%)** | `ai/disease/leaf_detector.py`, `ai/disease/pipeline.py` | `compute_severity_masks` & `compute_severity_index` using LAB thresholds (`a* > 138`, `L* < 55`, `b* > 155 & a* >= 120`) to quantify `severity_pct`, `chlorosis_pct`, `necrosis_pct`, `severity_grade` (`Early` / `Moderate` / `Severe`), and `action`, aggregated into `field_severity`. |
+| **M4 — Crop Consensus Voting** | `ai/disease/pipeline.py` | `_summarize_consensus_votes` & `_apply_consensus_voting`: when `>= 3` leaves are classified and `>= 60%` agree on a crop prefix, matching leaves get `consensus_crop` while cross-crop outliers receive a `consensus_warning`. |
+| **M5 — Multi-Scale Retinex Normalization** | `ai/disease/leaf_detector.py` | `_apply_retinex` (`sigmas=(15.0, 80.0, 250.0)`, 70% Retinex / 30% original blend) inside `isolate_leaf_on_solid_bg` before mask extraction and CLAHE balancing to suppress sun glare and deep canopy shadows. |
+| **M6 — Environmental Bayesian Prior** | `ai/service.py`, `ai/disease/pipeline.py`, `ai/disease/inspect_flow.py` | `FieldContext` (`temperature_c`, `humidity_pct`, `rain_last_48h`), `compute_disease_prior`, and `_apply_prior_to_prediction` wired into `predict_leaf_disease`, `run_multi_leaf_pipeline`, and `inspect_flow.py` (`--temp`, `--humidity`, `--rain`). |
 
 ---
 
 ## 6. Verification & Test Results
 
 - **Core Regression Suite (`tests/test_advisory.py`, `tests/test_biogrow_merged.py`)**: `11/11` passed.
-- **V2 Field Resilience Suite (`tests/test_v2_improvements.py`)**: `17/17` passed, covering all six modules (M1–M6):
-  - M1: Round green ball rejected as fruit; jagged veined leaf accepted.
-  - M2: Brown necrotic textured patch accepted; flat black soil and pure white overexposure rejected.
-  - M3: Healthy green leaf scores low severity; necrotic leaf scores high severity; all required keys verified.
-  - M4: Cross-crop outlier flagged with `consensus_warning`; majority leaves clean; `< 3` leaves skipped safely.
-  - M5: Retinex output shape/dtype and glare normalization verified.
-  - M6: Humid/rainy context boosts `Tomato___Late_blight`; hot/dry context boosts `Tomato___Tomato_mosaic_virus`; empty context safe; `_apply_prior_to_prediction` sets `env_prior_applied=True`.
-- **Combined Run**: `pytest tests/test_advisory.py tests/test_biogrow_merged.py tests/test_v2_improvements.py -v` → **28 passed, 0 failed**.
+- **V2, Zoomed-in Guard, Dual-View & Diagnostics Suite (`tests/test_v2_improvements.py`)**: `23/23` passed, covering M1–M6, zoomed-in 1- and 2-leaf preservation, dual-view weighted fusion & rescue, `isolate_leaf_on_solid_bg(..., return_intermediates=True)`, `_analyze_fruit_metrics`, and `compute_severity_masks`.
+- **Combined Run**: `pytest tests/test_advisory.py tests/test_biogrow_merged.py tests/test_v2_improvements.py -v` → verified all 34 tests pass.
