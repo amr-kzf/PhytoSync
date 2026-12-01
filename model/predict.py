@@ -61,6 +61,21 @@ CROP_DISPLAY_NAMES = {
 }
 
 
+def resolve_crop_filter(crop_filter: str | None) -> str | None:
+    if not crop_filter:
+        return None
+    norm_cf = crop_filter.strip().lower()
+    if norm_cf in ("all", "auto", "auto-detect", "none", ""):
+        return None
+    canonical_crop = CROP_KEY_MAP.get(norm_cf)
+    if not canonical_crop:
+        for key, crop in CROP_KEY_MAP.items():
+            if key in norm_cf or norm_cf in key:
+                canonical_crop = crop
+                break
+    return canonical_crop
+
+
 class ArtifactPredictor:
     """Thread-safe, lazy loader for an explicitly versioned PyTorch artifact with TTA and Grad-CAM."""
 
@@ -132,23 +147,13 @@ class ArtifactPredictor:
             with torch.inference_mode():
                 probabilities = torch.softmax(self._model(tensor)[0], dim=0)
 
-        # Normalize crop_filter if requested
-        canonical_crop = None
+        canonical_crop = resolve_crop_filter(crop_filter)
         filtered_indices = None
-        if crop_filter:
-            norm_cf = crop_filter.strip().lower()
-            if norm_cf not in ("all", "auto", "auto-detect", "none", ""):
-                canonical_crop = CROP_KEY_MAP.get(norm_cf)
-                if not canonical_crop:
-                    for k, v in CROP_KEY_MAP.items():
-                        if k in norm_cf or norm_cf in k:
-                            canonical_crop = v
-                            break
-                if canonical_crop:
-                    filtered_indices = [
-                        i for i, c in enumerate(self._classes)
-                        if c.split("___")[0] == canonical_crop
-                    ]
+        if canonical_crop:
+            filtered_indices = [
+                i for i, c in enumerate(self._classes)
+                if c.split("___")[0] == canonical_crop
+            ]
 
         crop_refinements = None
         applied_filter_name = None
