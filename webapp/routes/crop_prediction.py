@@ -2,11 +2,11 @@ import json
 import os
 from datetime import date
 from flask import Blueprint, render_template, request, jsonify, make_response, session, flash, redirect, url_for
-from extensions import db
-from models import CropStandard, PredictionReport, UserCrop
+from webapp.extensions import db
+from webapp.models import CropStandard, PredictionReport, UserCrop
 from utils.prediction_model import get_prediction, recommend_fertilizer
 from utils.water_requirements import crop_water_requirements
-from localization import current_language, translate_text
+from webapp.localization import current_language, translate_text
 
 crop_prediction_bp = Blueprint("crop_prediction", __name__)
 

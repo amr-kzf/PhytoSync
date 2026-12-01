@@ -2,8 +2,8 @@ import json
 from datetime import datetime, date, timedelta
 from werkzeug.security import generate_password_hash
 
-from extensions import db
-from models import User, UserCrop, CropLog, Topic, Answer, AnswerLike
+from webapp.extensions import db
+from webapp.models import User, UserCrop, CropLog, Topic, Answer, AnswerLike
 
 def seed_demo_platform():
     # 1. Create or update Demo Users

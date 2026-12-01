@@ -1,11 +1,18 @@
 import os
 import logging
 import re
+from pathlib import Path
 from flask import Blueprint, request, jsonify, session
 from openai import APIError, OpenAI
-from localization import current_language
+from webapp.localization import current_language
 
-chatbot_bp = Blueprint("chatbot", __name__, template_folder="templates", static_folder="static")
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+chatbot_bp = Blueprint(
+    "chatbot",
+    __name__,
+    template_folder=str(PROJECT_ROOT / "templates"),
+    static_folder=str(PROJECT_ROOT / "static"),
+)
 logger = logging.getLogger(__name__)
 GROQ_BASE_URL = "https://api.groq.com/openai/v1"
 DEFAULT_GROQ_MODEL = "openai/gpt-oss-120b"

@@ -11,7 +11,7 @@ from requests.exceptions import HTTPError
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from app import app, db
-from models import User, CropStandard, UserCrop, CropLog, Topic, Answer, PredictionReport
+from webapp.models import User, CropStandard, UserCrop, CropLog, Topic, Answer, PredictionReport
 
 class TestFullPlatformIntegration(unittest.TestCase):
     def setUp(self):
@@ -23,7 +23,7 @@ class TestFullPlatformIntegration(unittest.TestCase):
         self.app_context.push()
         
         db.create_all()
-        from seed_crops import seed_database
+        from webapp.seed.seed_crops import seed_database
         seed_database()
         
         # Create verified test user

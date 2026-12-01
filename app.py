@@ -7,13 +7,13 @@ import requests
 from flask import Flask, abort, redirect, request, url_for, render_template, session, flash
 from werkzeug.security import generate_password_hash, check_password_hash
 from dotenv import load_dotenv
-from localization import AR_TRANSLATIONS, current_language, translate_text
+from webapp.localization import AR_TRANSLATIONS, current_language, translate_text
 
 load_dotenv()
 
 # ================= CONFIG & EXTENSIONS =================
-from config import Config
-from extensions import db, mail
+from webapp.config import Config
+from webapp.extensions import db, mail
 
 # ================= APP INIT =================
 app = Flask(__name__)
@@ -32,15 +32,15 @@ def inject_language_context():
     }
 
 # ================= MODELS =================
-from models import User, Otp, Answer, Topic, CropStandard, UserCrop, CropLog
+from webapp.models import User, Otp, Answer, Topic, CropStandard, UserCrop, CropLog
 
 # ================= BLUEPRINTS =================
-from chatbot import chatbot_bp
-from crop_prediction import crop_prediction_bp
-from crop_tracking import crop_tracking_bp
-from auth import auth_bp
-from community import community_bp, give_daily_bonus
-from disease_detection import disease_bp
+from webapp.routes.chatbot import chatbot_bp
+from webapp.routes.crop_prediction import crop_prediction_bp
+from webapp.routes.crop_tracking import crop_tracking_bp
+from webapp.routes.auth import auth_bp
+from webapp.routes.community import community_bp, give_daily_bonus
+from webapp.routes.disease_detection import disease_bp
 
 app.register_blueprint(chatbot_bp)
 app.register_blueprint(crop_prediction_bp)
@@ -72,12 +72,12 @@ with app.app_context():
     try:
         # Check if CropStandards are seeded
         if CropStandard.query.count() == 0:
-            from seed_crops import seed_database
+            from webapp.seed.seed_crops import seed_database
             seed_database()
         
         # Keep the bundled showcase account aligned with the Egypt-focused demo.
         # This updates only the known local demo records; normal registered users are untouched.
-        from seed_demo_data import seed_demo_platform
+        from webapp.seed.seed_demo_data import seed_demo_platform
         seed_demo_platform()
     except Exception as e:
         print(f"[PhytoSync Warning] Seed database check: {e}")
@@ -109,7 +109,7 @@ def set_language():
 def demo_login():
     demo_user = User.query.filter_by(email="demo@phytosync.app").first()
     if not demo_user:
-        from seed_demo_data import seed_demo_platform
+        from webapp.seed.seed_demo_data import seed_demo_platform
         seed_demo_platform()
         demo_user = User.query.filter_by(email="demo@phytosync.app").first()
 

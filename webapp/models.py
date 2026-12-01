@@ -1,5 +1,5 @@
 from datetime import datetime, date
-from extensions import db
+from webapp.extensions import db
 
 
 # ================= USER =================

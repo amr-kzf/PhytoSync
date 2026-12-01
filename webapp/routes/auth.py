@@ -4,8 +4,8 @@ from datetime import datetime, timedelta
 from flask import Blueprint, render_template, request, redirect, url_for, flash, session
 from werkzeug.security import generate_password_hash
 
-from extensions import db
-from models import User, Otp
+from webapp.extensions import db
+from webapp.models import User, Otp
 from utils.mailer import send_otp_email
 
 auth_bp = Blueprint("auth", __name__)
