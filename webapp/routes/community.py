@@ -6,8 +6,8 @@ from werkzeug.utils import secure_filename
 from flask import Blueprint, render_template, request, redirect, url_for, session, flash, jsonify
 from sqlalchemy import func
 
-from extensions import db
-from models import Topic, Answer, User, PointTransaction, AnswerLike, AnswerComment, TopicImage
+from webapp.extensions import db
+from webapp.models import Topic, Answer, User, PointTransaction, AnswerLike, AnswerComment, TopicImage
 from utils.answer_validator import validate_answer_with_ai
 
 community_bp = Blueprint("community", __name__)

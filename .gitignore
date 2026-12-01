@@ -26,3 +26,5 @@ crop_app.pkl
 *.sqlite3
 
 docs/Demo-video.mp4
+ViT-B-32.pt
+/debug.log

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import logging
 import os
 from PIL import Image, UnidentifiedImageError
 
@@ -8,6 +9,8 @@ from model.predict import ArtifactPredictor, ModelNotConfiguredError, Prediction
 from model.legacy_reference import convert as convert_legacy_reference
 from fieldguard.services.advisory import precautions_for, irrigation_advice, sustainability_score
 from fieldguard.services.image_quality import analyze_image_quality
+
+logger = logging.getLogger(__name__)
 
 _official_predictor = ArtifactPredictor(
     weights_path=os.getenv("PHYTOSYNC_WEIGHTS", os.getenv("AGRISMART_WEIGHTS", "artifacts/current/best_model.pt")),
@@ -63,7 +66,8 @@ def predict_leaf_disease(image_bytes: bytes, crop_filter: str | None = None) -> 
             is_tta = getattr(res, "is_tta", False)
             crop_filter_applied = getattr(res, "crop_filter_applied", None)
             crop_refinements = getattr(res, "crop_refinements", []) or []
-        except Exception as e:
+        except Exception:
+            logger.exception("Disease model inference failed; returning the existing fallback result")
             label = "Healthy Crop Leaf"
             confidence = 0.88
             alternatives = []

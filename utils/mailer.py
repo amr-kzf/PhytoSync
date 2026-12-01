@@ -1,7 +1,7 @@
 import logging
 from flask_mail import Message
 from flask import current_app
-from extensions import mail
+from webapp.extensions import mail
 
 logger = logging.getLogger(__name__)
 

@@ -13,6 +13,70 @@
         background-color: var(--phyto-green-soft) !important;
         transform: scale(1.02);
     }
+
+    .multi-leaf-results {
+        display: grid;
+        gap: 10px;
+        margin: 0;
+        padding: 0;
+        list-style: none;
+    }
+
+    .multi-leaf-select {
+        display: grid;
+        width: 100%;
+        grid-template-columns: auto minmax(0, 1fr) auto;
+        gap: 14px;
+        align-items: center;
+        padding: 14px 16px;
+        border: 1px solid var(--phyto-line);
+        border-radius: 14px;
+        background: #fff;
+        text-align: left;
+        transition: border-color 180ms ease, background-color 180ms ease;
+    }
+
+    .multi-leaf-select:hover,
+    .multi-leaf-select[aria-pressed="true"] {
+        border-color: var(--phyto-green);
+        background: var(--phyto-green-soft);
+    }
+
+    .multi-leaf-index {
+        display: grid;
+        width: 38px;
+        height: 38px;
+        place-items: center;
+        border-radius: 12px;
+        background: var(--phyto-green-soft);
+        color: var(--phyto-green-dark);
+        font-weight: 800;
+    }
+
+    .multi-leaf-photo {
+        display: block;
+        width: 100%;
+        max-height: 680px;
+        object-fit: contain;
+        background: #e8eee9;
+        border-radius: 16px;
+    }
+
+    @media (max-width: 520px) {
+        .multi-leaf-select {
+            grid-template-columns: auto minmax(0, 1fr);
+        }
+
+        .multi-leaf-confidence {
+            grid-column: 2;
+        }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+        .multi-leaf-select {
+            transition-duration: 0.01ms;
+        }
+    }
 </style>
 {% endblock %}
 
@@ -163,6 +227,35 @@
                 <!-- 1. FILE UPLOAD -->
                 <div id="panel-upload" class="scan-panel block h-full flex flex-col justify-between">
                     <form id="uploadForm" class="flex flex-col h-full gap-4">
+                        <fieldset id="uploadModeFieldset" class="rounded-2xl border border-gray-200 bg-white p-4">
+                            <legend class="px-1 text-sm font-bold text-gray-900">Diagnosis mode</legend>
+                            <div class="grid gap-3 sm:grid-cols-2">
+                                <label for="uploadModeSingle"
+                                    class="flex cursor-pointer items-start gap-3 rounded-xl border border-gray-200 p-3 hover:border-emerald-500">
+                                    <input type="radio" id="uploadModeSingle" name="uploadMode" value="single"
+                                        class="mt-1 h-4 w-4 accent-emerald-600 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-700"
+                                        aria-describedby="uploadModeSingleHelp" checked>
+                                    <span>
+                                        <span class="block text-sm font-bold text-gray-900">Single leaf</span>
+                                        <span id="uploadModeSingleHelp" class="mt-1 block text-xs leading-5 text-gray-600">
+                                            Diagnose the full photo with the existing classifier and Grad-CAM.
+                                        </span>
+                                    </span>
+                                </label>
+                                <label for="uploadModeMultiple"
+                                    class="flex cursor-pointer items-start gap-3 rounded-xl border border-gray-200 p-3 hover:border-emerald-500">
+                                    <input type="radio" id="uploadModeMultiple" name="uploadMode" value="multiple"
+                                        class="mt-1 h-4 w-4 accent-emerald-600 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-700"
+                                        aria-describedby="uploadModeMultipleHelp">
+                                    <span>
+                                        <span class="block text-sm font-bold text-gray-900">Multiple leaves</span>
+                                        <span id="uploadModeMultipleHelp" class="mt-1 block text-xs leading-5 text-gray-600">
+                                            Detect and classify leaves separately in the photo.
+                                        </span>
+                                    </span>
+                                </label>
+                            </div>
+                        </fieldset>
                         <div class="drop-zone border-2 border-dashed border-gray-300 rounded-3xl p-8 flex flex-col items-center justify-center bg-gray-50 hover:bg-gray-100 cursor-pointer text-center flex-grow"
                             id="dropZone">
                             <i data-lucide="upload-cloud" class="w-12 h-12 text-emerald-500 mb-3"></i>
@@ -243,6 +336,34 @@
                     </form>
                 </div>
             </div>
+
+            <p id="detectionStatus" class="hidden mt-4 text-sm font-semibold text-emerald-800"
+                role="status" aria-live="polite"></p>
+
+            <section id="multiLeafResultsContainer"
+                class="hidden mt-8 pt-8 border-t border-gray-100 relative z-10 w-full"
+                aria-labelledby="multiLeafHeading">
+                <div class="mb-4 flex flex-wrap items-end justify-between gap-3">
+                    <div>
+                        <span class="ph-eyebrow">Whole-plant scan</span>
+                        <h5 id="multiLeafHeading" class="mt-1 text-xl font-bold text-gray-900">Leaf-by-leaf results</h5>
+                    </div>
+                    <span id="multiLeafCount" class="ph-status info"></span>
+                </div>
+
+                <figure class="ph-card p-3 sm:p-4 mb-5">
+                    <img id="multiLeafAnnotatedImage" class="multi-leaf-photo"
+                        alt="Uploaded plant photo with colored boxes marking detected leaves">
+                    <figcaption class="mt-3 text-xs text-gray-600">
+                        Green boxes indicate healthy predictions, red indicate disease predictions, and gray indicate unclear results.
+                    </figcaption>
+                </figure>
+
+                <p id="multiLeafSelectionStatus" class="mb-3 text-sm text-gray-700" role="status" aria-live="polite">
+                    Select a leaf to review its full diagnosis, Grad-CAM, precautions, and alternatives.
+                </p>
+                <ol id="multiLeafResultsList" class="multi-leaf-results"></ol>
+            </section>
 
             <!-- DIAGNOSIS RESULTS BOX -->
             <div id="diagnosisContainer"
@@ -463,7 +584,7 @@
         if (hash === '#irrigation-advisory') {
             const btn = document.querySelector('.tool-tab-btn[data-target="#irrigation-advisor-view"]');
             if (btn) btn.click();
-        } else if (hash === '#leaf-diagnostic') {
+        } else if (hash === '#leaf-diagnostic' || hash === '#livediagnostic') {
             const btn = document.querySelector('.tool-tab-btn[data-target="#leaf-doctor-view"]');
             if (btn) btn.click();
         }
@@ -491,6 +612,50 @@
     let currentCropFilter = 'all';
     let lastUploadedPayload = null;
     let currentUploadFile = null;
+    let currentUploadMode = 'single';
+    let diagnosisRequestSequence = 0;
+
+    function clearUploadResults() {
+        latestDiagnosisData = null;
+        const diagnosisContainer = document.getElementById('diagnosisContainer');
+        diagnosisContainer.classList.add('hidden');
+        diagnosisContainer.classList.remove('flex', 'flex-col');
+
+        const multiLeafContainer = document.getElementById('multiLeafResultsContainer');
+        multiLeafContainer.classList.add('hidden');
+        document.getElementById('multiLeafResultsList').replaceChildren();
+        document.getElementById('multiLeafAnnotatedImage').removeAttribute('src');
+        document.getElementById('multiLeafCount').textContent = '';
+        document.getElementById('multiLeafSelectionStatus').textContent =
+            'Select a leaf to review its full diagnosis, Grad-CAM, precautions, and alternatives.';
+
+        const status = document.getElementById('detectionStatus');
+        status.textContent = '';
+        status.classList.add('hidden');
+
+        const analyzeButton = document.getElementById('btnAnalyzeUpload');
+        if (analyzeButton) {
+            analyzeButton.disabled = false;
+            analyzeButton.removeAttribute('aria-busy');
+            analyzeButton.innerHTML = '<i data-lucide="microscope" class="w-4 h-4"></i> Analyze Foliage';
+            lucide.createIcons();
+        }
+    }
+
+    document.querySelectorAll('input[name="uploadMode"]').forEach(input => {
+        input.addEventListener('change', () => {
+            currentUploadMode = input.value;
+            if (lastUploadedPayload && lastUploadedPayload.type === 'file') {
+                diagnosisRequestSequence++;
+                clearUploadResults();
+                setDetectionStatus(
+                    currentUploadMode === 'single'
+                        ? 'Single leaf mode selected. Analyze to run the full-image prediction.'
+                        : 'Multiple leaves mode selected. Analyze to run leaf detection.'
+                );
+            }
+        });
+    });
 
     // Tab Switching UI
     document.querySelectorAll('.scan-tab-btn').forEach(btn => {
@@ -517,6 +682,8 @@
         }
         currentUploadFile = file;
         lastUploadedPayload = { type: 'file', data: file, filename: file.name };
+        diagnosisRequestSequence++;
+        clearUploadResults();
         const reader = new FileReader();
         reader.onload = function (e) {
             const preview = document.getElementById('uploadPreview');
@@ -591,28 +758,98 @@
         });
     }
 
+    function setDetectionStatus(message, isError = false) {
+        const status = document.getElementById('detectionStatus');
+        status.textContent = message;
+        status.classList.remove('hidden', 'text-emerald-800', 'text-red-700');
+        status.classList.add(isError ? 'text-red-700' : 'text-emerald-800');
+    }
+
+    function createUploadFormData(file, filename) {
+        const formData = new FormData();
+        formData.append('file', file, filename || 'leaf.jpg');
+        if (currentCropFilter && currentCropFilter !== 'all') {
+            formData.append('crop_filter', currentCropFilter);
+        }
+        return formData;
+    }
+
+    async function postSingleLeafUpload(file, filename) {
+        const response = await fetch('/api/disease/predict', {
+            method: 'POST',
+            body: createUploadFormData(file, filename)
+        });
+        const data = await response.json();
+        if (!response.ok || !data || data.error) {
+            throw new Error((data && data.error) || `Single-image diagnosis failed (${response.status})`);
+        }
+        return data;
+    }
+
+    async function postMultiLeafWithFallback(file, filename) {
+
+        try {
+            const response = await fetch('/api/disease/multi_leaf', {
+                method: 'POST',
+                body: createUploadFormData(file, filename)
+            });
+            const data = await response.json();
+            if (!response.ok || !data || data.error || !['single', 'multi'].includes(data.mode)) {
+                throw new Error((data && data.error) || `Multi-leaf request failed (${response.status})`);
+            }
+            return { data, usedFallback: false };
+        } catch (multiLeafError) {
+            console.warn('Multi-leaf request failed; using the existing single-image endpoint.', multiLeafError);
+            const response = await fetch('/api/disease/predict', {
+                method: 'POST',
+                body: createUploadFormData(file, filename)
+            });
+            const data = await response.json();
+            if (!response.ok || !data || data.error) {
+                throw new Error((data && data.error) || `Single-image fallback failed (${response.status})`);
+            }
+            return { data, usedFallback: true };
+        }
+    }
+
     async function executeDiagnosis(payloadObj) {
+        const requestSequence = payloadObj.type === 'file' ? ++diagnosisRequestSequence : null;
+        if (payloadObj.type === 'file') {
+            clearUploadResults();
+        }
         const btnUpload = document.getElementById('btnAnalyzeUpload');
         if (btnUpload) {
             btnUpload.disabled = true;
+            btnUpload.setAttribute('aria-busy', 'true');
             btnUpload.innerHTML = '<svg class="animate-spin h-5 w-5 text-white mr-2" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path></svg> Analyzing...';
         }
 
         try {
-            let res, data;
-            if (payloadObj.type === 'file' || payloadObj.type === 'blob') {
-                const formData = new FormData();
-                formData.append('file', payloadObj.data, payloadObj.filename || 'leaf.jpg');
-                if (currentCropFilter && currentCropFilter !== 'all') {
-                    formData.append('crop_filter', currentCropFilter);
+            let data;
+            if (payloadObj.type === 'file' && currentUploadMode === 'single') {
+                setDetectionStatus('Single leaf mode: using full-image prediction. Leaf count is not measured.');
+                data = await postSingleLeafUpload(
+                    payloadObj.data,
+                    payloadObj.filename || 'leaf.jpg'
+                );
+            } else if (payloadObj.type === 'file' || payloadObj.type === 'blob') {
+                setDetectionStatus('Checking the image for multiple leaves…');
+                const result = await postMultiLeafWithFallback(
+                    payloadObj.data,
+                    payloadObj.filename || 'leaf.jpg'
+                );
+                data = result.data;
+                if (result.usedFallback) {
+                    setDetectionStatus('Multi-leaf request failed; using single-image fallback. Leaf count unavailable.');
+                } else if (data.mode === 'multi') {
+                    setDetectionStatus(`Leaves detected: ${data.total_leaves_detected}. Showing leaf-by-leaf results.`);
+                } else if (data.mode === 'single') {
+                    setDetectionStatus(
+                        `Leaves detected: ${data.detected_leaf_count}. Using the existing single-image diagnosis.`
+                    );
                 }
-                res = await fetch('/api/disease/predict', {
-                    method: 'POST',
-                    body: formData
-                });
-                data = await res.json();
             } else if (payloadObj.type === 'esp32') {
-                res = await fetch('/api/disease/esp32', {
+                const response = await fetch('/api/disease/esp32', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({
@@ -620,23 +857,123 @@
                         crop_filter: currentCropFilter !== 'all' ? currentCropFilter : ''
                     })
                 });
-                data = await res.json();
+                data = await response.json();
+                if (!response.ok) {
+                    throw new Error(data.error || `ESP32 diagnosis failed (${response.status})`);
+                }
+                setDetectionStatus('ESP32-CAM used its existing diagnosis route; leaf count unavailable.');
+            }
+
+            if (requestSequence !== null && requestSequence !== diagnosisRequestSequence) {
+                return;
+            }
+
+            if (data && data.mode === 'single') {
+                document.getElementById('multiLeafResultsContainer').classList.add('hidden');
+                data = data.result;
             }
 
             if (data && data.error) {
+                setDetectionStatus(data.error, true);
                 alert(window.PhytoSyncI18n.translate(data.error));
+            } else if (data && data.mode === 'multi') {
+                renderMultiLeafResults(data);
             } else if (data) {
+                document.getElementById('multiLeafResultsContainer').classList.add('hidden');
                 renderDiseaseResult(data);
             }
         } catch (err) {
-            alert(window.PhytoSyncI18n.translate('Diagnosis failed: ') + err.message);
+            if (requestSequence === null || requestSequence === diagnosisRequestSequence) {
+                setDetectionStatus(`Diagnosis failed: ${err.message}`, true);
+                alert(window.PhytoSyncI18n.translate('Diagnosis failed: ') + err.message);
+            }
         } finally {
-            if (btnUpload) {
+            if (btnUpload && (requestSequence === null || requestSequence === diagnosisRequestSequence)) {
                 btnUpload.disabled = false;
+                btnUpload.removeAttribute('aria-busy');
                 btnUpload.innerHTML = '<i data-lucide="microscope" class="w-4 h-4 mr-2"></i> Analyze Foliage';
                 lucide.createIcons();
             }
         }
+    }
+
+    function renderMultiLeafResults(data) {
+        latestDiagnosisData = null;
+        const diagnosisContainer = document.getElementById('diagnosisContainer');
+        diagnosisContainer.classList.add('hidden');
+        diagnosisContainer.classList.remove('flex');
+
+        const container = document.getElementById('multiLeafResultsContainer');
+        const leaves = Array.isArray(data.leaves) ? data.leaves : [];
+        document.getElementById('multiLeafAnnotatedImage').src =
+            'data:image/jpeg;base64,' + data.annotated_image_b64;
+        document.getElementById('multiLeafCount').textContent =
+            `${leaves.length} leaves detected`;
+
+        const list = document.getElementById('multiLeafResultsList');
+        list.replaceChildren();
+        leaves.forEach(leaf => {
+            const prediction = leaf.prediction || {};
+            const diagnosis = leaf.diagnosis || prediction.display_label || prediction.label ||
+                prediction.error || 'Diagnosis unavailable';
+            const confidence = Number(prediction.confidence);
+            const confidenceText = Number.isFinite(confidence)
+                ? `${Math.round(confidence * 100)}% confidence`
+                : 'Confidence unavailable';
+
+            const item = document.createElement('li');
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.className = 'multi-leaf-select cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-700';
+            button.setAttribute('aria-pressed', 'false');
+            button.setAttribute(
+                'aria-label',
+                `View full diagnosis for leaf ${leaf.leaf_index}: ${diagnosis}, ${confidenceText}`
+            );
+
+            const index = document.createElement('span');
+            index.className = 'multi-leaf-index';
+            index.textContent = `#${leaf.leaf_index}`;
+
+            const detail = document.createElement('span');
+            detail.className = 'min-w-0';
+            const label = document.createElement('strong');
+            label.className = 'block text-sm text-gray-900';
+            label.textContent = diagnosis;
+            const bbox = document.createElement('span');
+            bbox.className = 'block text-xs text-gray-600';
+            bbox.textContent = Array.isArray(leaf.bbox)
+                ? `Box (x1, y1, x2, y2): ${leaf.bbox.join(', ')}`
+                : 'Leaf position unavailable';
+            detail.append(label, bbox);
+
+            const confidenceBadge = document.createElement('span');
+            confidenceBadge.className = 'multi-leaf-confidence text-sm font-bold text-gray-700';
+            confidenceBadge.textContent = confidenceText;
+            button.append(index, detail, confidenceBadge);
+
+            button.addEventListener('click', () => {
+                list.querySelectorAll('.multi-leaf-select').forEach(resultButton => {
+                    resultButton.setAttribute('aria-pressed', 'false');
+                });
+                button.setAttribute('aria-pressed', 'true');
+                if (prediction.error) {
+                    document.getElementById('multiLeafSelectionStatus').textContent = prediction.error;
+                    return;
+                }
+                document.getElementById('multiLeafSelectionStatus').textContent =
+                    `Showing full diagnosis for leaf #${leaf.leaf_index}.`;
+                renderDiseaseResult(prediction);
+            });
+
+            item.appendChild(button);
+            list.appendChild(item);
+        });
+
+        document.getElementById('multiLeafSelectionStatus').textContent =
+            'Select a leaf to review its full diagnosis, Grad-CAM, precautions, and alternatives.';
+        container.classList.remove('hidden');
+        container.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     }
 
     // Render Disease Result

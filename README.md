@@ -14,7 +14,7 @@
 [![Flask](https://img.shields.io/badge/Flask-3.0+-111827?style=for-the-badge&logo=flask&logoColor=white)](https://flask.palletsprojects.com/)
 [![PyTorch](https://img.shields.io/badge/PyTorch-Model-ee4c2c?style=for-the-badge&logo=pytorch&logoColor=white)](https://pytorch.org/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-Service-009688?style=for-the-badge&logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
-[![Tests](https://img.shields.io/badge/Tests-27%20Passing-16a34a?style=for-the-badge&logo=pytest&logoColor=white)](tests/)
+[![Tests](https://img.shields.io/badge/Tests-64%20Passing-16a34a?style=for-the-badge&logo=pytest&logoColor=white)](tests/)
 
 **Detect plant diseases from leaf images, monitor farm conditions, and turn field data into actionable agricultural guidance.**
 
@@ -119,7 +119,7 @@ The diagram presents the full product vision: image and sensor acquisition, AI a
 
 <div align="center">
 
-| 38 | 45,770 | 11,079 | 98.73% | 0.9795 | 27 |
+| 38 | 45,770 | 11,079 | 98.73% | 0.9795 | 64 |
 |:--:|:--:|:--:|:--:|:--:|:--:|
 | Disease/healthy classes | Training images | Validation images | Validation accuracy | Validation macro-F1 | Passing automated tests |
 
@@ -146,7 +146,7 @@ These are validation-split measurements, not official field-test results. The re
 
 ### Verified platform results
 
-The automated suite currently covers **27 passing tests** across the Flask platform and FastAPI advisory service, including:
+The automated suite covers the Flask platform and FastAPI advisory service, including:
 
 | Area | Verified behavior |
 |:--|:--|
@@ -156,6 +156,8 @@ The automated suite currently covers **27 passing tests** across the Flask platf
 | Crop workflows | Crop recommendation, farm creation, tracking, and alert flows are exercised |
 | Community | Topics, answers, and engagement flows are tested |
 | Assistant | Offline guidance and optional hosted-chat error handling are tested |
+
+Latest full local run: **65 tests, 64 passed, 1 failed**. The failing `test_dashboard_marks_live_weather_and_shows_humidity` received the sample-weather fallback instead of the mocked live-weather result. No weather logic was changed in this pass; whether this failure predates the earlier restructuring is unverified.
 
 ### Farmer journey
 
@@ -177,6 +179,7 @@ The architecture intentionally separates diagnosis from irrigation logic: advice
 | Web application | Flask 3, Flask-SQLAlchemy, Jinja2 |
 | Image and advisory API | FastAPI, Pydantic, Uvicorn |
 | Disease classification | PyTorch, TorchVision, EfficientNet-B0 |
+| Multi-leaf detection | Ultralytics YOLO-World and CLIP |
 | Crop recommendation | Scikit-learn, Pandas, NumPy |
 | Database | SQLite locally; SQLAlchemy-compatible databases through `DATABASE_URL` |
 | Image processing | Pillow |
@@ -190,17 +193,29 @@ The architecture intentionally separates diagnosis from irrigation logic: advice
 
 ```powershell
 git clone https://github.com/amr-kzf/PhytoSync.git
-cd PhytoSync
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-pip install -r requirements.txt
-Copy-Item .env.example .env
-python app.py
+Set-Location PhytoSync
+if (-not (Test-Path -LiteralPath '.venv\Scripts\python.exe')) {
+    py -3 -m venv .venv
+}
+& .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+if (-not (Test-Path -LiteralPath '.env')) {
+    Copy-Item .env.example .env
+}
+.\.venv\Scripts\python.exe app.py
 ```
 
 Open [http://127.0.0.1:5144](http://127.0.0.1:5144).
 
-> For environment variables, local-network access, the FastAPI service, tests, and model setup, continue with the sections below.
+Run the Quick Start in Windows PowerShell; `Set-Location PhytoSync` moves into the cloned repository before environment setup and launch. The install step is for a fresh virtual environment; the dependency ranges in `requirements.txt` are not a lockfile. Do not rerun it in an existing environment just to set up model assets. For environment variables, local-network access, the FastAPI service, tests, and model setup, continue with the sections below.
+
+### Leaf upload modes
+
+The Leaf diagnosis page has two explicit upload modes:
+
+- **Single leaf** is the default and uses the existing whole-image `/api/disease/predict` classifier and Grad-CAM result.
+- **Multiple leaves** calls `/api/disease/multi_leaf` first. If more than one leaf is detected, the page shows numbered boxes, a per-leaf legend, and selectable full results. Zero or one detected leaf uses the existing whole-image diagnosis path. If the multi-leaf request itself fails, the page falls back to `/api/disease/predict`.
+
+Browser camera capture and ESP32-CAM use their existing paths and are not changed by the upload-mode choice.
 
 ---
 
@@ -236,7 +251,7 @@ The Flask development server listens on `0.0.0.0` for local-network access. Open
 Run the FastAPI service separately:
 
 ```powershell
-python -m uvicorn fieldguard.main:app --reload --host 127.0.0.1 --port 8000
+.\.venv\Scripts\python.exe -m uvicorn fieldguard.main:app --reload --host 127.0.0.1 --port 8000
 ```
 
 Interactive documentation is available at [http://127.0.0.1:8000/docs](http://127.0.0.1:8000/docs).
@@ -244,10 +259,10 @@ Interactive documentation is available at [http://127.0.0.1:8000/docs](http://12
 Run the test suite:
 
 ```powershell
-python -m unittest discover -s tests -v
+.\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
-When the optional model variables are not configured, the included public PlantVillage baseline is used if available.
+When the optional model variables are not configured, the included public PlantVillage baseline is used if available. Run launch, diagnostic, and test commands from the repository root so relative third-party and legacy artifact paths resolve consistently.
 
 ---
 
@@ -259,6 +274,8 @@ When the optional model variables are not configured, the included public PlantV
 | `POST` | `/api/predict` | Upload and classify a leaf image |
 | `POST` | `/api/advisory` | Return an irrigation action and audit trace |
 | `POST` | `/api/esp32/capture` | Capture an image from a private-network ESP32-CAM |
+| `POST` | `/api/disease/predict` | Existing Flask whole-image disease classifier |
+| `POST` | `/api/disease/multi_leaf` | Detection-first Flask upload route with per-leaf results when multiple leaves are found |
 
 Example prediction request:
 
@@ -300,6 +317,94 @@ The checked-in run metadata includes:
 Recorded artifacts are available in [`artifacts/public_plantvillage_baseline/`](artifacts/public_plantvillage_baseline/).
 
 These values describe the local validation split. They do not establish field performance, calibrated confidence, or a correct treatment recommendation.
+
+### Model artifacts and local setup
+
+Single leaf uses the existing whole-image classifier. Multiple leaves adds YOLO-World detection and an OpenAI CLIP text encoder, then classifies each detected crop with that same classifier.
+
+| Artifact | Purpose and loader | Required path | Source and integrity |
+|:--|:--|:--|:--|
+| PlantVillage classifier | Single and Multiple modes; `ArtifactPredictor` builds EfficientNet-B0 and loads a PyTorch `state_dict` with `weights_only=True`. The paired JSON contains 38 labels. | `artifacts/public_plantvillage_baseline/best_model.pt` and `artifacts/public_plantvillage_baseline/class_names.json` | Already tracked on `main` as a regular Git file (not Git LFS); no model download is needed. The checkpoint is 16,519,353 bytes. Local-reference SHA-256 for the checkpoint: `a9e54487712b87ebe43d0328afc79c2c0dd9148e6408b6322d917a60383cbe71`. |
+| YOLOv8s-WorldV2 | Multiple mode; loaded by `ultralytics.YOLOWorld`, then supplied with the app's leaf prompts. | `artifacts/yolov8s-worldv2.pt` | [Ultralytics YOLO-World docs](https://docs.ultralytics.com/models/yolo-world/) link the [official v8.4.0 asset](https://github.com/ultralytics/assets/releases/download/v8.4.0/yolov8s-worldv2.pt). The release metadata publishes SHA-256 `9b2c17ab6124a913e9b3a5c170617920d91b0f01111a8479da69f00e2cf27792`; the local file is 25,923,032 bytes and matches it. |
+| CLIP ViT-B/32 | Multiple mode; Ultralytics' `WorldModel` builds `clip:ViT-B/32` through its CLIP text-model wrapper. | `weights/clip/ViT-B-32.pt` | The [OpenAI CLIP implementation](https://github.com/openai/CLIP) defines the [official ViT-B/32 asset URL](https://openaipublic.azureedge.net/clip/models/40d365715913c9da98579312b702a82c18be219cc2a73407c4526f58eba950af/ViT-B-32.pt). The URL's SHA-256 is `40d365715913c9da98579312b702a82c18be219cc2a73407c4526f58eba950af`; the local file is 353,976,522 bytes and matches it. |
+
+The classifier chooses a configured `PHYTOSYNC_WEIGHTS` / `PHYTOSYNC_CLASS_NAMES` pair first (with legacy `AGRISMART_*` fallback), then the tracked PlantVillage baseline. In the inspected environment, the optional `artifacts/current/` pair is absent, so the tracked baseline is active. The classifier checkpoint is already in `origin/main`; it is not one of the ignored detector downloads. The PlantVillage training data is not included.
+
+#### Install and download on Windows
+
+From the project root, create the directories and install the repository dependencies in a fresh `.venv` as shown in Quick Start. The verified environment used Ultralytics 8.4.223, PyTorch 2.15.0, torchvision 0.29.2, OpenCV 5.1.0, and the Ultralytics/CLIP Git repository at commit `7ffa84b3bfa40c42ecc1c77147a855e69cb2dd40`. `open_clip_torch` and `transformers` are not used by this detector. The `clip` package is not listed in `requirements.txt`: Ultralytics' current `text_model.py` installs `git+https://github.com/ultralytics/CLIP.git` on first use if `import clip` fails. That fallback is unpinned and requires Git/network access.
+
+Both detector paths are excluded from Git; confirm the exclusions with the `git check-ignore` command below. The app's detector path is resolved from the module location. In the verified Ultralytics settings, `WEIGHTS_DIR` is `weights` when commands run from the project root, so CLIP uses `weights/clip/`. The YOLO loader receives the explicit `artifacts/yolov8s-worldv2.pt` path.
+
+The code can download missing weights automatically: the verified Ultralytics 8.4.223 checkpoint loader calls `attempt_download_asset` for a missing YOLO `.pt` asset, and its release asset is `v8.4.0`; CLIP's `clip.load` downloads missing `ViT-B/32` weights to `WEIGHTS_DIR/clip` and validates the URL SHA-256. Thus first use of Multiple leaves needs internet if the files or the CLIP package are absent. A bad existing CLIP file is warned about and re-downloaded by that loader; verify and preserve any existing file before first use. A bad existing YOLO file is not checksum-repaired by that loader and can fail to load. With dependencies and both correct files already present, inference can run without downloading these model assets; a clean-clone/offline setup was not tested.
+
+To download manually without silently replacing an existing file, use the official URLs and published hashes below. The temporary `.download` files are left in place if a download or hash check fails; inspect them before deciding whether to remove them.
+
+```powershell
+New-Item -ItemType Directory -Force artifacts, weights\clip | Out-Null
+
+$assets = @(
+    [pscustomobject]@{
+        Url = 'https://github.com/ultralytics/assets/releases/download/v8.4.0/yolov8s-worldv2.pt'
+        Path = (Join-Path (Get-Location) 'artifacts\yolov8s-worldv2.pt')
+        Sha256 = '9b2c17ab6124a913e9b3a5c170617920d91b0f01111a8479da69f00e2cf27792'
+    },
+    [pscustomobject]@{
+        Url = 'https://openaipublic.azureedge.net/clip/models/40d365715913c9da98579312b702a82c18be219cc2a73407c4526f58eba950af/ViT-B-32.pt'
+        Path = (Join-Path (Get-Location) 'weights\clip\ViT-B-32.pt')
+        Sha256 = '40d365715913c9da98579312b702a82c18be219cc2a73407c4526f58eba950af'
+    }
+)
+
+foreach ($asset in $assets) {
+    $temporaryPath = "$($asset.Path).download"
+    if ((Test-Path -LiteralPath $asset.Path) -or (Test-Path -LiteralPath $temporaryPath)) {
+        throw "Refusing to overwrite existing model or download: $($asset.Path)"
+    }
+}
+
+foreach ($asset in $assets) {
+    $temporaryPath = "$($asset.Path).download"
+    Invoke-WebRequest -UseBasicParsing -Uri $asset.Url -OutFile $temporaryPath
+    $actualHash = (Get-FileHash -LiteralPath $temporaryPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($actualHash -ne $asset.Sha256) {
+        throw "SHA-256 mismatch for $($asset.Path); temporary file was retained."
+    }
+    [System.IO.File]::Move($temporaryPath, $asset.Path)
+}
+
+Get-FileHash artifacts\yolov8s-worldv2.pt, weights\clip\ViT-B-32.pt -Algorithm SHA256
+```
+
+#### Check that the artifacts load
+
+Run the app and diagnostics from the repository root. The first command checks the active classifier through its existing predictor interface. The second runs the existing multi-leaf inspector, which exercises YOLO-World, CLIP prompt encoding, and the per-crop classifier. Outputs are written under `%TEMP%`.
+
+```powershell
+if (-not (Test-Path -LiteralPath 'artifacts\public_plantvillage_baseline\best_model.pt')) {
+    throw 'Tracked classifier checkpoint is missing.'
+}
+if (-not (Test-Path -LiteralPath 'artifacts\public_plantvillage_baseline\class_names.json')) {
+    throw 'Tracked classifier class list is missing.'
+}
+Get-FileHash artifacts\public_plantvillage_baseline\best_model.pt -Algorithm SHA256
+
+$imagePath = 'C:\path\to\your\leaf-image.jpg'
+if (-not (Test-Path -LiteralPath $imagePath)) {
+    throw 'Set $imagePath to an existing local leaf image.'
+}
+& .\.venv\Scripts\python.exe -c "import sys; from pathlib import Path; from utils.disease_model import get_active_predictor; predictor, mode, _ = get_active_predictor(); result = predictor.predict_bytes(Path(sys.argv[1]).read_bytes(), generate_cam=False); print(mode, result.label, result.confidence)" $imagePath
+$outputDir = Join-Path $env:TEMP ("PhytoSync-model-check-" + [guid]::NewGuid().ToString('N'))
+& .\.venv\Scripts\python.exe -m model.detection.inspect_flow --image $imagePath --crop tomato --multi-leaf --output-dir $outputDir
+```
+
+To check that Git will continue to ignore the two downloaded model files, run `git check-ignore -v artifacts/yolov8s-worldv2.pt weights/clip/ViT-B-32.pt`.
+
+#### Licenses and attribution
+
+The [Ultralytics package license](https://github.com/ultralytics/ultralytics/blob/main/LICENSE) and the [Ultralytics CLIP fork license](https://github.com/ultralytics/CLIP/blob/main/LICENSE) identify their code as AGPL-3.0. The [original YOLO-World license](https://github.com/AILab-CVC/YOLO-World/blob/master/LICENSE) is GPL-3.0; Ultralytics' model documentation says its YOLO-World weights were migrated from that repository and credits its authors. The [OpenAI CLIP license](https://github.com/openai/CLIP/blob/main/LICENSE) is MIT for its code. These are separate from PhytoSync's [MIT license](LICENSE). The upstream pages do not establish a separate asset-only redistribution grant for every checkpoint, and this repository's classifier metadata does not document the PlantVillage dataset's license. Review upstream and dataset terms before redistributing weights or offering a public service; do not infer that the repository MIT license clears third-party code, weights, or training data.
+
+These are local-reference SHA-256 values for the files checked in this environment, not independent signatures. The YOLO value matches GitHub's published release digest; the CLIP value matches the checksum embedded in the official model URL and verified by its loader. The classifier value is only a local reference because no upstream checkpoint checksum was identified.
 
 <div align="center">
   <img src="docs/confusion-matrix-normalized.png" alt="Normalized confusion matrix for the public PlantVillage baseline" width="85%">
@@ -371,32 +476,38 @@ The roadmap distinguishes engineering improvements from model claims: a feature 
 
 ```text
 PhytoSync/
-├── app.py                         # Flask application entry point
-├── auth.py                        # Authentication and OTP routes
-├── community.py                   # Farmer community forum
-├── crop_prediction.py             # Crop recommendation routes
-├── crop_tracking.py               # Farm records and alerts
-├── disease_detection.py           # Leaf-disease Flask routes
-├── fieldguard/                    # FastAPI and advisory services
+├── app.py                         # Flask launch entry point
+├── webapp/                        # Flask config, models, routes, and seed data
+│   ├── routes/                    # Auth, community, crop, disease, and chatbot blueprints
+│   └── seed/                      # Demo crop and platform data
+├── fieldguard/                    # Standalone FastAPI advisory/image service
 │   ├── main.py
 │   ├── schemas.py
 │   └── services/
-├── model/                         # Training, evaluation, and prediction
-├── templates/                     # Jinja2 pages
+├── model/                         # Classifier training, prediction, evaluation, preparation
+│   └── detection/                 # YOLO-World detector, pipeline, and inspect_flow CLI
+├── utils/                         # Shared classifier, mail, avatar, and crop helpers
+├── templates/                     # Flask/Jinja pages
 ├── static/                        # CSS, JavaScript, and images
 ├── tests/                         # Unit and integration tests
 ├── artifacts/
-│   └── public_plantvillage_baseline/
-├── docs/
-│   ├── PHYTOSYCN-Architecture.png
-│   ├── confusion-matrix-normalized.png
-│   ├── INTEGRATION_DECISIONS.md
-│   └── WALKTHROUGH.md
+│   ├── public_plantvillage_baseline/ # Included classifier baseline and evaluation
+│   └── yolov8s-worldv2.pt          # Local, ignored detector weights
+├── weights/clip/ViT-B-32.pt       # Local, ignored CLIP weights
+├── docs/                          # Architecture, walkthrough, and integration decisions
 ├── report/                        # Model reporting
+├── downloaded_test_leaves/        # Local test images, ignored
+├── downloaded_from_google/        # Local diagnostic images, ignored
+├── scratch/                       # Local diagnostics, ignored
 └── requirements.txt
 ```
 
-Local databases, virtual environments, `.env`, scratch files, downloaded test images, and the legacy model binary are intentionally excluded from Git.
+`instance/` holds local runtime data, and `.venv/` is the project environment. The `scripts/` directory is currently empty; the detector diagnostic command lives in `model/detection/inspect_flow.py`. Local databases, `.env`, virtual environments, scratch files, downloaded images, and detector weights are excluded from Git. A legacy reference snapshot is retained in an external archive and is not part of the runnable project.
+
+### Known limitations
+
+- Automatic detection can still fragment some close-up leaves (including the grape close-up used during integration). Use **Single leaf** for that case; no detector tuning is claimed by this restructuring.
+- A previous local server connection ended during a grape-image request. Its cause was not established. The Flask test client has returned successful responses for the multi-leaf baseline and the Cedar photo, but that does not explain the earlier exit.
 
 ---
 

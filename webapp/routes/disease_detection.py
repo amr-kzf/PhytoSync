@@ -1,19 +1,20 @@
 import io
 import ipaddress
 import os
+from pathlib import Path
 from urllib.error import URLError
 from urllib.request import urlopen
-from flask import Blueprint, render_template, request, jsonify, session, redirect, url_for
+from flask import Blueprint, current_app, make_response, render_template, request, jsonify, session, redirect, url_for
 
 from datetime import date
 import json
 
-from extensions import db
-from models import UserCrop, CropLog
+from webapp.extensions import db
+from webapp.models import UserCrop, CropLog
 from utils.disease_model import predict_leaf_disease, get_active_predictor
 from fieldguard.services.advisory import irrigation_advice, sustainability_score
 from fieldguard.schemas import SensorContext
-from localization import current_language, localize_disease_result, translate_text
+from webapp.localization import current_language, localize_disease_result, translate_text
 
 disease_bp = Blueprint("disease_detection", __name__)
 MAX_UPLOAD_BYTES = 8 * 1024 * 1024
@@ -25,18 +26,106 @@ def _error_response(message, status):
 
 
 @disease_bp.route("/disease_detection")
+@disease_bp.route("/disease-detection")
 def disease_detection():
     predictor, model_mode, model_notice = get_active_predictor()
     user_crops = []
     if "user_id" in session:
         user_crops = UserCrop.query.filter_by(user_id=session["user_id"]).all()
         
-    return render_template(
+    response = make_response(render_template(
         "Disease_Detection/disease_detection.html",
         model_mode=model_mode,
         model_notice=model_notice,
         user_crops=user_crops
+    ))
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@disease_bp.route("/api/disease/multi_leaf", methods=["POST"])
+def api_multi_leaf_predict():
+    if "file" not in request.files:
+        return _error_response("No image file provided in upload.", 400)
+
+    image_file = request.files["file"]
+    if image_file.filename == "":
+        return _error_response("Selected file is empty.", 400)
+
+    payload = image_file.stream.read(MAX_UPLOAD_BYTES + 1)
+    if len(payload) > MAX_UPLOAD_BYTES:
+        return _error_response("Image size exceeds the 8 MB limit.", 413)
+
+    from PIL import Image, UnidentifiedImageError
+
+    try:
+        with Image.open(io.BytesIO(payload)) as image:
+            image.verify()
+    except (UnidentifiedImageError, OSError, Image.DecompressionBombError):
+        return _error_response("Uploaded file is not a valid image.", 422)
+
+    from model.detection.pipeline import get_leaf_detector, run_detection_first_pipeline
+
+    crop_filter = request.form.get("crop_filter", "").strip() or None
+    try:
+        detector = get_leaf_detector()
+        from ultralytics.utils import WEIGHTS_DIR
+
+        yolo_weights = Path(detector.weights_path)
+        clip_weights = Path(WEIGHTS_DIR) / "clip" / "ViT-B-32.pt"
+        current_app.logger.info(
+            "Multi-leaf pipeline starting: crop_filter=%s yolo_weights=%s yolo_exists=%s "
+            "yolo_loaded_before=%s confidence_threshold=%s clip_weights=%s clip_exists=%s "
+            "clip_initialized_before=%s",
+            crop_filter or "none",
+            yolo_weights,
+            yolo_weights.is_file(),
+            detector._model is not None,
+            detector.conf_threshold,
+            clip_weights,
+            clip_weights.is_file(),
+            detector._model is not None,
+        )
+        result = run_detection_first_pipeline(
+            payload,
+            crop_filter=crop_filter,
+            detector=detector,
+        )
+    except Exception:
+        current_app.logger.exception("Multi-leaf detector/classification pipeline failed")
+        raise
+
+    leaf_count = result.get("detected_leaf_count", result.get("total_leaves_detected"))
+    current_app.logger.info(
+        "Multi-leaf pipeline completed: mode=%s leaves=%s yolo_loaded=%s "
+        "clip_weights=%s clip_exists=%s clip_initialized_by_yoloworld=%s",
+        result.get("mode"),
+        leaf_count,
+        detector._model is not None,
+        clip_weights,
+        clip_weights.is_file(),
+        detector._model is not None,
     )
+    language = current_language(session.get("language"))
+    if result["mode"] == "single":
+        result["result"] = localize_disease_result(result["result"], language)
+        return jsonify(result)
+
+    boxes = []
+    for leaf in result.get("leaves", []):
+        prediction = localize_disease_result(leaf.get("prediction", {}), language)
+        leaf["prediction"] = prediction
+        diagnosis = prediction.get("display_label") or prediction.get("label")
+        leaf["diagnosis"] = diagnosis
+        boxes.append({
+            "leaf_index": leaf.get("leaf_index"),
+            "bbox": leaf.get("bbox"),
+            "diagnosis": diagnosis,
+            "confidence": prediction.get("confidence"),
+        })
+    result["boxes"] = boxes
+    return jsonify(result)
+
 
 @disease_bp.route("/api/disease/predict", methods=["POST"])
 def api_predict():
@@ -243,7 +332,7 @@ def api_save_to_farm():
         crop_log.disease_status = status_val
         
     try:
-        from community import award_points
+        from webapp.routes.community import award_points
         award_points(session["user_id"], 10, f"Logged foliage diagnosis for {user_crop.farm_name}")
     except Exception:
         pass
