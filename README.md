@@ -402,6 +402,11 @@ To check that Git will continue to ignore the two downloaded model files, run `g
 
 #### Licenses and attribution
 
+The fine-tuned tomato field checkpoint (`artifacts/finetuned_field.pt`) is released under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). It was trained using these datasets, also provided under CC BY 4.0:
+
+- Oni, Mangsura Kabir, and Tabia Tanzin Prama. [Tomato Leaf Image Dataset for Disease Analysis in Real-World Environment, v1](https://doi.org/10.17632/rnbsw72zb5.1). Mendeley Data, 2024. [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+- Ramin Uddin Laskar and Bhagwan Sahay Meena. [Paired tomato leaf images and nine-channel field sensor data for disease and pest damage detection (Barak Valley, Assam, India)](https://doi.org/10.5281/zenodo.23969986). Zenodo, 2026. [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+
 The [Ultralytics package license](https://github.com/ultralytics/ultralytics/blob/main/LICENSE) and the [Ultralytics CLIP fork license](https://github.com/ultralytics/CLIP/blob/main/LICENSE) identify their code as AGPL-3.0. The [original YOLO-World license](https://github.com/AILab-CVC/YOLO-World/blob/master/LICENSE) is GPL-3.0; Ultralytics' model documentation says its YOLO-World weights were migrated from that repository and credits its authors. The [OpenAI CLIP license](https://github.com/openai/CLIP/blob/main/LICENSE) is MIT for its code. These are separate from PhytoSync's [MIT license](LICENSE). The upstream pages do not establish a separate asset-only redistribution grant for every checkpoint, and this repository's classifier metadata does not document the PlantVillage dataset's license. Review upstream and dataset terms before redistributing weights or offering a public service; do not infer that the repository MIT license clears third-party code, weights, or training data.
 
 These are local-reference SHA-256 values for the files checked in this environment, not independent signatures. The YOLO value matches GitHub's published release digest; the CLIP value matches the checksum embedded in the official model URL and verified by its loader. The classifier value is only a local reference because no upstream checkpoint checksum was identified.

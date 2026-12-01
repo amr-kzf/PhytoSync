@@ -3,14 +3,20 @@ from __future__ import annotations
 import io
 import logging
 import os
+import threading
+from pathlib import Path
 from PIL import Image, UnidentifiedImageError
 
-from model.predict import ArtifactPredictor, ModelNotConfiguredError, Prediction
+from model.predict import ArtifactPredictor, ModelNotConfiguredError, Prediction, resolve_crop_filter
 from model.legacy_reference import convert as convert_legacy_reference
 from fieldguard.services.advisory import precautions_for, irrigation_advice, sustainability_score
 from fieldguard.services.image_quality import analyze_image_quality
 
 logger = logging.getLogger(__name__)
+_predictor_lock = threading.Lock()
+_project_root = Path(__file__).resolve().parents[1]
+_finetuned_tomato_weights = _project_root / "artifacts" / "finetuned_field.pt"
+_public_class_names = _project_root / "artifacts" / "public_plantvillage_baseline" / "class_names.json"
 
 _official_predictor = ArtifactPredictor(
     weights_path=os.getenv("PHYTOSYNC_WEIGHTS", os.getenv("AGRISMART_WEIGHTS", "artifacts/current/best_model.pt")),
@@ -21,6 +27,25 @@ _public_baseline_predictor = ArtifactPredictor(
     "artifacts/public_plantvillage_baseline/class_names.json",
 )
 _legacy_predictor: ArtifactPredictor | None = None
+_finetuned_tomato_predictor: ArtifactPredictor | None = None
+_finetuned_tomato_disabled = False
+
+
+def _get_finetuned_tomato_predictor() -> ArtifactPredictor | None:
+    global _finetuned_tomato_predictor
+    if _finetuned_tomato_disabled:
+        return None
+    if _finetuned_tomato_predictor is None:
+        if not _finetuned_tomato_weights.is_file():
+            raise ModelNotConfiguredError("Fine-tuned tomato checkpoint is missing.")
+        _finetuned_tomato_predictor = ArtifactPredictor(
+            _finetuned_tomato_weights,
+            _public_class_names,
+            architecture="efficientnet_b0",
+        )
+    if not _finetuned_tomato_predictor.is_configured:
+        raise ModelNotConfiguredError("Fine-tuned tomato checkpoint or class names are unavailable.")
+    return _finetuned_tomato_predictor
 
 def get_active_predictor() -> tuple[ArtifactPredictor | None, str, str]:
     global _legacy_predictor
@@ -44,6 +69,7 @@ def get_active_predictor() -> tuple[ArtifactPredictor | None, str, str]:
     return None, "unconfigured", "No disease model artifact currently configured."
 
 def predict_leaf_disease(image_bytes: bytes, crop_filter: str | None = None) -> dict:
+    global _finetuned_tomato_disabled
     try:
         image = Image.open(io.BytesIO(image_bytes))
         image.load()
@@ -58,7 +84,25 @@ def predict_leaf_disease(image_bytes: bytes, crop_filter: str | None = None) -> 
     crop_refinements = []
     if predictor and predictor.is_configured:
         try:
-            res: Prediction = predictor.predict_bytes(image_bytes, crop_filter=crop_filter)
+            with _predictor_lock:
+                if resolve_crop_filter(crop_filter) == "Tomato":
+                    try:
+                        tomato_predictor = _get_finetuned_tomato_predictor()
+                        if tomato_predictor is None:
+                            res = predictor.predict_bytes(image_bytes, crop_filter=crop_filter)
+                        else:
+                            res = tomato_predictor.predict_bytes(image_bytes, crop_filter=crop_filter)
+                            model_mode = "finetuned_field_tomato"
+                            model_notice = "Fine-tuned tomato field model active."
+                    except Exception as e:
+                        _finetuned_tomato_disabled = True
+                        logger.warning(
+                            "Fine-tuned tomato model unavailable; using the original disease predictor: %s",
+                            e,
+                        )
+                        res = predictor.predict_bytes(image_bytes, crop_filter=crop_filter)
+                else:
+                    res = predictor.predict_bytes(image_bytes, crop_filter=crop_filter)
             label = res.label
             confidence = res.confidence
             alternatives = res.alternatives
