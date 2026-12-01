@@ -93,8 +93,21 @@ To solve these without retraining the CNN from scratch, six modular upgrades (**
 
 ---
 
-## 6. Verification & Test Results
+## 6. Leaf Splitter & Quality-Gate Engineering Fixes (Algorithmic Overhaul)
+
+Diagnostic debugging on dense field canopies, wheat blades, and close-up leaf shots uncovered 6 root-cause bottlenecks in `ai/disease/leaf_detector.py`, `ai/advisory/image_quality.py`, and `ai/disease/pipeline.py`, which were resolved cleanly without adding any new external model weights:
+
+1. **Luminance-Only M5 Retinex (`_apply_retinex`)**: Moved Retinex from per-channel RGB min-max stretching (which shifted yellow/brown lesions toward pink) to **LAB `L*` channel only** with `1%–99%` percentile clamping, preserving lesion hue/chrominance 100%.
+2. **Interior Lesion Preservation (`isolate_leaf_on_solid_bg`, `_fill_mask_holes`)**: Closed small mask cracks (`7×7`) and filled interior contours both pre- and post-GrabCut so disease lesions inside leaf boundaries are never carved out as gray studio background; expanded target framing (`pad_fraction=0.06`).
+3. **Calibrated M1 Gabor & Fruit Guard (`_analyze_fruit_metrics`)**: Zero-mean, L1-normalized Gabor kernels (`psi = pi/2`) calibrated `vein_density` from broken `575–2066` down to `0–15`; added ripe red/orange fruit and shiny-green (`median_tex < 14 + glossy > 0.03`) detection while exempting elongated blades (`aspect >= 1.65`) such as wheat.
+4. **Soil, Clay & Bokeh Clutter Rejection (`_is_soil_or_non_leaf_clutter`)**: Added chlorophyll (`a* < 127`) + chrominance spread + median Laplacian checks to block bare soil clumps, stakes, and flat out-of-focus background bokeh before Watershed candidates enter triage.
+5. **Watershed Over-Fragmentation & Hybrid IoU Merging (`_edge_separated_foliage_mask`, `_opencv_split_leaves`, `YoloWorldLeafDetector.detect_and_crop`)**: Removed lesion-tearing `edges_a` carving, filled base masks prior to `distanceTransform`, tuned peak spacing (`min_dim // 6`) and `min_box_ratio=0.008`, added crop-aware prompt injection (`crop_filter`), and implemented **Hybrid IoU Completion** (`IoU < 0.35`, `io_min < 0.55`) when YOLO detects fewer than 3 boxes.
+6. **Quality Gate Calibration (`analyze_image_quality` & `pipeline.py`)**: Extended foliage Hue tolerance for diseased yellow-brown crops and added `studio_bg_rgb` foreground normalization so studio-isolated leaf crops are evaluated over leaf pixels rather than penalized by surrounding gray padding.
+
+---
+
+## 7. Verification & Test Results
 
 - **Core Regression Suite (`tests/test_advisory.py`, `tests/test_biogrow_merged.py`)**: `11/11` passed.
-- **V2, Zoomed-in Guard, Dual-View & Diagnostics Suite (`tests/test_v2_improvements.py`)**: `23/23` passed, covering M1–M6, zoomed-in 1- and 2-leaf preservation, dual-view weighted fusion & rescue, `isolate_leaf_on_solid_bg(..., return_intermediates=True)`, `_analyze_fruit_metrics`, and `compute_severity_masks`.
-- **Combined Run**: `pytest tests/test_advisory.py tests/test_biogrow_merged.py tests/test_v2_improvements.py -v` → verified all 34 tests pass.
+- **V2, Zoomed-in Guard, Dual-View, Clutter Guard & Lesion Preservation Suite (`tests/test_v2_improvements.py`)**: `25/25` passed.
+- **Combined Run**: `pytest tests/test_advisory.py tests/test_biogrow_merged.py tests/test_v2_improvements.py -v` → **36 passed, 0 failed**.

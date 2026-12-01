@@ -8,8 +8,12 @@ def analyze_image_quality(
     image: Image.Image,
     confidence: float,
     alternatives: list[dict[str, float | str]] | None = None,
+    studio_bg_rgb: tuple[int, int, int] | None = None,
 ) -> tuple[bool, list[str]]:
     """Determine whether an image has plant/leaf characteristics or is out-of-distribution.
+
+    When studio_bg_rgb is provided (pre-isolated multi-leaf studio crop), foliage ratios and
+    variance are computed over foreground leaf pixels rather than penalizing the studio gray canvas.
 
     Returns (is_valid_plant, warnings_list).
     """
@@ -17,6 +21,7 @@ def analyze_image_quality(
 
     # 1. Blank, uniform, or solid-color image check
     rgb_image = image.convert("RGB")
+    rgb_arr = np.array(rgb_image)
     stat = ImageStat.Stat(rgb_image)
     if all(v < 12.0 for v in stat.var):
         return False, ["Blank or solid-color image detected. Please upload a clear photo of a crop leaf."]
@@ -25,10 +30,19 @@ def analyze_image_quality(
     hsv = rgb_image.convert("HSV")
     h, s, v = np.array(hsv).transpose(2, 0, 1)
 
-    # Foliage green, yellow, brown/leaf necrosis
-    # Hue: 18..115 (scale 0..255), Saturation >= 20, Value >= 20
-    foliage_mask = (h >= 18) & (h <= 115) & (s >= 20) & (v >= 20)
-    foliage_ratio = float(np.mean(foliage_mask))
+    if studio_bg_rgb is not None:
+        bg_arr = np.array(studio_bg_rgb, dtype=np.int16).reshape(1, 1, 3)
+        fg_mask = np.max(np.abs(rgb_arr.astype(np.int16) - bg_arr), axis=2) > 14
+        fg_ratio = float(np.mean(fg_mask))
+        if fg_ratio < 0.04:
+            return False, ["Isolated studio crop contains no visible foreground leaf pixels."]
+        # Include yellowed & browned diseased tissue (PIL Hue 8..115) evaluated on foreground pixels
+        foliage_mask = (h >= 8) & (h <= 115) & (s >= 15) & (v >= 20) & fg_mask
+        foliage_ratio = float(np.sum(foliage_mask) / max(1, int(np.sum(fg_mask))))
+    else:
+        # Foliage green, yellow, and mild blighted yellow-brown (PIL HSV Hue 12..115)
+        foliage_mask = (h >= 12) & (h <= 115) & (s >= 20) & (v >= 20)
+        foliage_ratio = float(np.mean(foliage_mask))
 
     # Reject non-plant scenes with negligible foliage (< 6%)
     # This filters out people, cars, rooms, furniture, clothing, screens, etc.

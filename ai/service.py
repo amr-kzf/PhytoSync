@@ -211,7 +211,12 @@ def get_predictor_status() -> dict[str, bool]:
     }
 
 
-def predict_leaf_disease(image_bytes: bytes, crop_filter: str | None = None, field_context: FieldContext | None = None) -> dict:
+def predict_leaf_disease(
+    image_bytes: bytes,
+    crop_filter: str | None = None,
+    field_context: FieldContext | None = None,
+    studio_bg_rgb: tuple[int, int, int] | None = None,
+) -> dict:
     """Validate an uploaded leaf image, run disease classification, and attach precautions.
 
     M6: Optional FieldContext applies Bayesian environmental priors to re-weight
@@ -253,7 +258,7 @@ def predict_leaf_disease(image_bytes: bytes, crop_filter: str | None = None, fie
         model_mode = "demo_heuristic"
         model_notice = "Demo leaf analysis mode active."
 
-    is_valid_plant, warnings = analyze_image_quality(image, confidence, alternatives)
+    is_valid_plant, warnings = analyze_image_quality(image, confidence, alternatives, studio_bg_rgb=studio_bg_rgb)
 
     if not is_valid_plant:
         return {

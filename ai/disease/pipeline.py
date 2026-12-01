@@ -15,7 +15,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from PIL import Image, ImageDraw
 
-from ai.disease.leaf_detector import DetectedLeaf, YoloWorldLeafDetector
+from ai.disease.leaf_detector import DetectedLeaf, STUDIO_BG_RGB, YoloWorldLeafDetector
 
 _default_detector: YoloWorldLeafDetector | None = None
 
@@ -263,6 +263,7 @@ def run_multi_leaf_pipeline(
         image_bytes,
         max_leaves=max_leaves,
         collect_diagnostics=collect_diagnostics,
+        crop_filter=crop_filter,
     )
     det_ms = (time.perf_counter() - t_det_start) * 1000.0
 
@@ -281,9 +282,19 @@ def run_multi_leaf_pipeline(
             )
         ]
 
+    solid_bg_param = (
+        STUDIO_BG_RGB
+        if (not fallback_full_frame and getattr(active_detector, "isolate_background", True))
+        else None
+    )
+
     def _classify_worker(leaf: DetectedLeaf) -> dict:
         t_leaf = time.perf_counter()
-        pred_solid = predict_leaf_disease(leaf.crop_bytes, crop_filter=crop_filter)
+        pred_solid = predict_leaf_disease(
+            leaf.crop_bytes,
+            crop_filter=crop_filter,
+            studio_bg_rgb=solid_bg_param,
+        )
         pred_natural = (
             predict_leaf_disease(leaf.natural_crop_bytes, crop_filter=crop_filter)
             if leaf.natural_crop_bytes

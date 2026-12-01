@@ -15,8 +15,11 @@ import cv2
 sys.path.insert(0, ".")
 
 from PIL import Image
+from ai.advisory.image_quality import analyze_image_quality
 from ai.disease.leaf_detector import (
+    STUDIO_BG_RGB,
     _analyze_fruit_metrics,
+    _is_soil_or_non_leaf_clutter,
     _is_smooth_fruit,
     _is_dead_foliage_valid,
     _apply_retinex,
@@ -328,8 +331,37 @@ def test_isolation_return_intermediates_and_fruit_metrics():
     m = _analyze_fruit_metrics(arr)
     for k in ("is_fruit", "reason", "circularity", "vein_density", "aspect_ratio"):
         assert k in m
+    assert m["vein_density"] < 30.0, f"Normalized Gabor vein density should be bounded, got {m['vein_density']}"
     sev_m = compute_severity_masks(np.array(solid_img), np.full((256, 256), 255, dtype=np.uint8))
     assert set(sev_m.keys()) == {"valid", "necrotic_ab", "dark_necrosis", "chlorosis", "lesion_mask"}
+
+
+def test_soil_clutter_rejected_and_elongated_wheat_spared():
+    """Bare flat soil is rejected as clutter; elongated smooth cereal/wheat blades are NOT rejected as round fruits."""
+    rng = np.random.default_rng(99)
+    soil = np.clip(np.full((64, 64, 3), (112, 92, 78)) + rng.integers(-6, 7, (64, 64, 3)), 0, 255).astype(np.uint8)
+    is_clutter, _ = _is_soil_or_non_leaf_clutter(soil)
+    assert is_clutter, "Low-chroma uniform mud/soil must be rejected as clutter"
+
+    # Elongated soft wheat blade (180x60 -> aspect=3.0) with low texture must NOT trigger tomato fruit guard
+    wheat = np.full((60, 180, 3), (95, 138, 62), dtype=np.uint8)
+    m = _analyze_fruit_metrics(wheat)
+    assert not m["is_fruit"], f"Elongated wheat blade should not be flagged as fruit: {m}"
+
+
+def test_grabcut_preserves_interior_yellow_lesion_and_quality_gate():
+    """Yellow/brown lesion inside a green leaf must NOT be punched out to gray, and studio gate must accept it."""
+    img = np.full((120, 120, 3), (20, 20, 20), dtype=np.uint8)
+    cv2.ellipse(img, (60, 60), (42, 48), 0, 0, 360, (55, 135, 45), -1)
+    # Draw yellow-brown necrotic lesion directly inside center of leaf
+    cv2.circle(img, (60, 60), 14, (195, 155, 55), -1)
+
+    solid_img, inter = isolate_leaf_on_solid_bg(Image.fromarray(img), return_intermediates=True)
+    # Center pixel of grabcut mask MUST remain foreground (255), never erased as hole!
+    assert inter["grabcut_mask"][60, 60] > 0, "Interior disease lesion must remain foreground in GrabCut mask"
+
+    valid, warnings = analyze_image_quality(solid_img, 0.55, studio_bg_rgb=STUDIO_BG_RGB)
+    assert valid, f"Isolated studio leaf should pass studio quality gate, got warnings={warnings}"
 
 
 if __name__ == "__main__":

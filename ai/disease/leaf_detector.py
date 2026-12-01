@@ -27,6 +27,7 @@ DEFAULT_LEAF_PROMPTS = [
     "plant leaf",
     "green leaf",
     "yellow leaf",
+    "crop leaf blade",           # Wheat, maize, rice & cereal foliage
     "dry dead plant leaf",        # M2: necrotic / desiccated leaves
     "brown curled diseased leaf", # M2: late-blight / fire-blight curled leaves
     "wilted necrotic foliage",    # M2: heavily wilted canopy
@@ -36,10 +37,10 @@ DEFAULT_LEAF_PROMPTS = [
 FRUIT_PROMPT_LABELS = {"tomato fruit"}
 STUDIO_BG_RGB = (176, 178, 174)  # Neutral PlantVillage-like studio gray
 
-# M1 thresholds — tuned on tomato-field test images
-_CIRCULARITY_FRUIT_THRESHOLD = 0.72   # above this → almost certainly a round fruit
-_VEIN_DENSITY_MIN = 2.5               # Gabor response below this → smooth surface (fruit/stem)
-_ASPECT_RATIO_MIN = 1.15              # leaves are rarely square; combined with circularity
+# M1 thresholds — empirically calibrated with zero-mean L1-normalized Gabor kernels
+_CIRCULARITY_FRUIT_THRESHOLD = 0.72   # above this + smooth/glossy → round fruit
+_VEIN_DENSITY_MIN = 0.80              # calibrated normalized Gabor below this → veinless surface
+_ASPECT_RATIO_MIN = 1.25              # near-square blobs combined with circularity/gloss
 
 
 @dataclass(frozen=True)
@@ -57,6 +58,20 @@ class DetectedLeaf:
     natural_crop_bytes: bytes = b""
 
 
+def _fill_mask_holes(mask_u8: np.ndarray, close_ksize: int = 7) -> np.ndarray:
+    """Close small cracks and fill all interior holes so leaf lesions never leak to background."""
+    if not np.any(mask_u8 > 0):
+        return mask_u8
+    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (close_ksize, close_ksize))
+    closed = cv2.morphologyEx(mask_u8, cv2.MORPH_CLOSE, k, iterations=1)
+    contours, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not contours:
+        return closed
+    filled = np.zeros_like(closed)
+    cv2.drawContours(filled, contours, -1, 255, thickness=cv2.FILLED)
+    return filled
+
+
 def _foliage_mask_lab_hsv(rgb: np.ndarray) -> np.ndarray:
     """Combine HSV + LAB + texture to isolate green, yellow, and brown/blighted leaves (excluding sky/flat soil)."""
     hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
@@ -66,20 +81,20 @@ def _foliage_mask_lab_hsv(rgb: np.ndarray) -> np.ndarray:
 
     lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB)
     l_ch, a_ch, b_ch = cv2.split(lab)
-    lab_green_yellow = ((a_ch < 127) | ((b_ch > 136) & (a_ch < 136))) & (l_ch > 18)
+    lab_green_yellow = ((a_ch < 127) | ((b_ch > 136) & (a_ch < 138))) & (l_ch > 18)
     healthy_or_yellow = green_yellow_hsv & lab_green_yellow
 
-    # Blighted / dried brown leaves: warm hue (5..35), moderate value (35..220), textured (not flat soil/sky)
+    # Blighted / dried brown leaves: warm hue (7..35), moderate saturation & texture (avoid flat dirt)
     gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
     grad_x = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
     grad_y = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
     grad_mag = cv2.magnitude(grad_x, grad_y)
     local_tex = cv2.boxFilter(grad_mag, -1, (9, 9))
     brown_blighted = (
-        (h_ch >= 5) & (h_ch <= 38)
-        & (s_ch >= 10) & (s_ch <= 210)
-        & (v_ch >= 35) & (v_ch <= 220)
-        & (local_tex > 24.0)
+        (h_ch >= 7) & (h_ch <= 35)
+        & (s_ch >= 18) & (s_ch <= 200)
+        & (v_ch >= 38) & (v_ch <= 215)
+        & (local_tex > 26.0)
     )
 
     combined = healthy_or_yellow | brown_blighted
@@ -90,12 +105,58 @@ def _foliage_mask_lab_hsv(rgb: np.ndarray) -> np.ndarray:
     return mask_u8
 
 
+def _is_soil_or_non_leaf_clutter(rgb_patch: np.ndarray, mask_patch: np.ndarray | None = None) -> tuple[bool, str]:
+    """Reject bare soil/mulch clumps and rigid wooden stakes before classification."""
+    if rgb_patch.shape[0] < 16 or rgb_patch.shape[1] < 16:
+        return True, "tiny_clutter"
+
+    valid = (
+        (mask_patch > 0)
+        if mask_patch is not None and np.any(mask_patch > 0)
+        else np.ones(rgb_patch.shape[:2], dtype=bool)
+    )
+    if np.sum(valid) < 80:
+        return True, "sparse_clutter"
+
+    hsv = cv2.cvtColor(rgb_patch, cv2.COLOR_RGB2HSV)
+    lab = cv2.cvtColor(rgb_patch, cv2.COLOR_RGB2LAB)
+    h_vals = hsv[:, :, 0][valid]
+    s_vals = hsv[:, :, 1][valid]
+    v_vals = hsv[:, :, 2][valid]
+    l_vals = lab[:, :, 0][valid]
+    a_vals = lab[:, :, 1][valid]
+    b_vals = lab[:, :, 2][valid]
+
+    chlorophyll_ratio = float(np.mean((h_vals >= 22) & (h_vals <= 96) & (s_vals >= 24) & (v_vals >= 25) & (a_vals < 127)))
+    yellow_chlorosis_ratio = float(np.mean((h_vals >= 16) & (h_vals <= 35) & (s_vals >= 40) & (b_vals > 143) & (a_vals <= 132) & (l_vals > 55)))
+    plant_chroma_ratio = chlorophyll_ratio + yellow_chlorosis_ratio
+
+    # Bare soil / clay / dull brown mud: negligible green/yellow chroma + uniform chromatic spread
+    color_spread = float(np.std(a_vals) + np.std(b_vals))
+    gray_p = cv2.cvtColor(rgb_patch, cv2.COLOR_RGB2GRAY)
+    lap_med = float(np.median(np.abs(cv2.Laplacian(gray_p, cv2.CV_32F))[valid]))
+    if plant_chroma_ratio < 0.05 and float(np.mean(s_vals)) < 98.0 and color_spread < 12.0 and lap_med < 20.0:
+        return True, f"bare_soil(chroma={plant_chroma_ratio:.2f},spread={color_spread:.1f})"
+
+    # Uniform out-of-focus background bokeh (very flat color AND nearly zero Laplacian detail)
+    if lap_med < 2.0 and color_spread < 7.5:
+        return True, f"uniform_blur_bg(lap_med={lap_med:.1f},spread={color_spread:.1f})"
+
+    # Dark soil shadows or dead bamboo stakes: overly elongated + nearly devoid of plant chroma
+    h_p, w_p = rgb_patch.shape[:2]
+    aspect = max(h_p, w_p) / max(1, min(h_p, w_p))
+    if aspect > 3.1 and plant_chroma_ratio < 0.08:
+        return True, f"wood_stake_or_twig(aspect={aspect:.2f})"
+
+    return False, "valid_foliage"
+
+
 def _analyze_fruit_metrics(rgb_patch: np.ndarray, mask_patch: np.ndarray | None = None) -> dict:
     """
     M1 — Geometric Fruit Guard metrics & decision.
 
-    Computes circularity, 4-orientation Gabor vein density, aspect ratio, and
-    Laplacian/gloss texture so callers can reject smooth fruits or audit decisions.
+    Computes circularity, zero-mean L1-normalized Gabor vein density, aspect ratio,
+    red fruit color ratio, and interior Laplacian/gloss texture.
     """
     base_metrics = {
         "is_fruit": False,
@@ -138,11 +199,15 @@ def _analyze_fruit_metrics(rgb_patch: np.ndarray, mask_patch: np.ndarray | None 
         if perimeter > 0:
             circularity = float((4.0 * np.pi * area) / (perimeter ** 2))
 
-    # Signal 2: Gabor Vein Density
+    # Signal 2: Zero-mean L1-normalized Gabor Vein Density (calibrated ~0..15)
     vein_response_total = 0.0
+    gray_f = gray.astype(np.float32)
     for theta in (0.0, np.pi / 4, np.pi / 2, 3 * np.pi / 4):
-        gabor_k = cv2.getGaborKernel((21, 21), 4.0, theta, 10.0, 0.5, 0, ktype=cv2.CV_32F)
-        resp = cv2.filter2D(gray.astype(np.float32), cv2.CV_32F, gabor_k)
+        gabor_k = cv2.getGaborKernel((15, 15), 3.0, theta, 8.0, 0.5, np.pi / 2, ktype=cv2.CV_32F)
+        gabor_k -= float(gabor_k.mean())
+        denom = float(np.sum(np.abs(gabor_k))) + 1e-6
+        gabor_k /= denom
+        resp = cv2.filter2D(gray_f, cv2.CV_32F, gabor_k)
         vein_response_total += float(np.mean(np.abs(resp)[valid]))
     vein_density = vein_response_total / 4.0
 
@@ -150,30 +215,36 @@ def _analyze_fruit_metrics(rgb_patch: np.ndarray, mask_patch: np.ndarray | None 
     h_patch, w_patch = rgb_patch.shape[:2]
     aspect = max(w_patch, h_patch) / (min(w_patch, h_patch) + 1e-6)
 
-    # Signal 4: Laplacian texture + HSV glossiness
+    # Signal 4: Interior Laplacian texture + HSV glossiness + Ripe red/orange fruit color
     lap = np.abs(cv2.Laplacian(gray, cv2.CV_32F))[valid]
     mean_tex = float(np.mean(lap))
+    median_tex = float(np.median(lap))
     smooth_ratio = float(np.mean(lap < 8.0))
     hsv = cv2.cvtColor(rgb_patch, cv2.COLOR_RGB2HSV)
-    glossy_ratio = float(np.mean((hsv[:, :, 1][valid] < 65) & (hsv[:, :, 2][valid] > 180)))
+    h_v, s_v, v_v = hsv[:, :, 0][valid], hsv[:, :, 1][valid], hsv[:, :, 2][valid]
+    glossy_ratio = float(np.mean((s_v < 70) & (v_v > 180)))
+    red_fruit_ratio = float(np.mean(((h_v <= 9) | (h_v >= 165)) & (s_v >= 65) & (v_v >= 45)))
 
     is_fruit = False
     reason = "accepted_leaf"
     if circularity > 0.84:
         is_fruit = True
-        reason = f"circularity>{0.84} ({circularity:.2f})"
-    elif vein_density < _VEIN_DENSITY_MIN and circularity > 0.55:
+        reason = f"circularity>0.84 ({circularity:.2f})"
+    elif red_fruit_ratio > 0.30 and circularity > 0.52 and aspect < 1.65:
+        is_fruit = True
+        reason = f"red_fruit(red={red_fruit_ratio:.2f},circ={circularity:.2f})"
+    elif vein_density < _VEIN_DENSITY_MIN and circularity > 0.58 and aspect < 1.65:
         is_fruit = True
         reason = f"low_vein({vein_density:.2f})+round({circularity:.2f})"
-    elif aspect < _ASPECT_RATIO_MIN and circularity > 0.72 and vein_density < 4.5:
+    elif aspect < 1.38 and circularity > 0.60 and glossy_ratio > 0.03 and median_tex < 14.0:
         is_fruit = True
-        reason = f"square_aspect({aspect:.2f})+round({circularity:.2f})"
-    elif circularity > _CIRCULARITY_FRUIT_THRESHOLD and (mean_tex < 14.0 or vein_density < 3.5):
+        reason = f"glossy_round_fruit(circ={circularity:.2f},gloss={glossy_ratio:.2f},med={median_tex:.1f})"
+    elif circularity > _CIRCULARITY_FRUIT_THRESHOLD and (mean_tex < 14.0 or vein_density < 0.75):
         is_fruit = True
         reason = f"round_smooth(circ={circularity:.2f},tex={mean_tex:.1f})"
-    elif (mean_tex < 11.0) or (smooth_ratio > 0.55 and glossy_ratio > 0.03):
+    elif circularity > 0.58 and aspect < 1.65 and ((mean_tex < 11.0) or (smooth_ratio > 0.55 and glossy_ratio > 0.03)):
         is_fruit = True
-        reason = f"smooth_glossy(tex={mean_tex:.1f},gloss={glossy_ratio:.2f})"
+        reason = f"smooth_glossy(circ={circularity:.2f},tex={mean_tex:.1f},gloss={glossy_ratio:.2f})"
 
     return {
         "is_fruit": is_fruit,
@@ -244,47 +315,45 @@ def _is_dead_foliage_valid(rgb_patch: np.ndarray, mask_patch: np.ndarray | None 
 # ---------------------------------------------------------------------------
 def _apply_retinex(rgb: np.ndarray, sigmas: tuple[float, ...] = (15.0, 80.0, 250.0)) -> np.ndarray:
     """
-    M5 — Multi-Scale Retinex (MSR) for field illumination normalization.
+    M5 — Luminance-Only Multi-Scale Retinex (MSR) in LAB space.
 
-    Removes the effect of direct sunlight glare and deep canopy shadows so that
-    EfficientNet sees the true leaf tissue colour regardless of lighting conditions.
-    Applied *before* GrabCut isolation for best mask accuracy, and again on the
-    final crop before saving to bytes.
+    Normalizes harsh sunlight glare and deep canopy shadows on L* ONLY while
+    leaving a* and b* chrominance untouched so yellow/brown disease lesions
+    never shift toward false pink/magenta tones.
     """
-    img = rgb.astype(np.float32) + 1.0  # avoid log(0)
-    retinex = np.zeros_like(img)
+    lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+    l_orig = lab[:, :, 0]
+    l_pos = l_orig + 1.0  # avoid log(0)
+
+    retinex = np.zeros_like(l_pos)
     for sigma in sigmas:
-        blur = cv2.GaussianBlur(img, (0, 0), sigma)
-        retinex += np.log(img) - np.log(blur + 1.0)
+        blur = cv2.GaussianBlur(l_pos, (0, 0), sigma)
+        retinex += np.log(l_pos) - np.log(blur + 1.0)
     retinex /= len(sigmas)
 
-    # Normalize each channel independently to [0, 255]
-    out = np.empty_like(img)
-    for c in range(3):
-        ch = retinex[:, :, c]
-        lo, hi = ch.min(), ch.max()
-        out[:, :, c] = (ch - lo) / (hi - lo + 1e-6) * 255.0
+    lo, hi = float(np.percentile(retinex, 1.0)), float(np.percentile(retinex, 99.0))
+    if hi - lo < 1e-6:
+        lo, hi = float(retinex.min()), float(retinex.max())
+    l_ret = np.clip((retinex - lo) / (hi - lo + 1e-6) * 255.0, 0.0, 255.0)
 
-    # Soft blend with original to preserve natural colour (70 % Retinex, 30 % original)
-    blended = cv2.addWeighted(out, 0.70, img - 1.0, 0.30, 0)
-    return np.clip(blended, 0, 255).astype(np.uint8)
+    lab[:, :, 0] = np.clip(0.55 * l_ret + 0.45 * l_orig, 0.0, 255.0)
+    return cv2.cvtColor(lab.astype(np.uint8), cv2.COLOR_LAB2RGB)
 
 
 def _edge_separated_foliage_mask(rgb: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Use Canny/Sobel edges on lightness + color to carve boundaries between overlapping leaves."""
+    """Use strong luminance overlap boundaries to separate leaves without tearing internal disease spots."""
     base_mask = _foliage_mask_lab_hsv(rgb)
+    # Seal small interior lesion gaps so Watershed peaks track whole leaves rather than spot rings
+    closed_base = _fill_mask_holes(base_mask, close_ksize=5)
+
     lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB)
-    l_ch, a_ch, _ = cv2.split(lab)
+    l_ch = lab[:, :, 0]
+    blur_l = cv2.GaussianBlur(l_ch, (7, 7), 0)
+    edges_l = cv2.Canny(blur_l, 55, 145)
+    edges_l = cv2.dilate(edges_l, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)), iterations=1)
 
-    # Detect strong boundaries between overlapping leaves
-    blur_l = cv2.GaussianBlur(l_ch, (5, 5), 0)
-    edges_l = cv2.Canny(blur_l, 45, 130)
-    edges_a = cv2.Canny(cv2.GaussianBlur(a_ch, (5, 5), 0), 25, 80)
-    edges = cv2.bitwise_or(edges_l, edges_a)
-    edges = cv2.dilate(edges, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)), iterations=1)
-
-    separated = cv2.bitwise_and(base_mask, cv2.bitwise_not(edges))
-    return base_mask, separated
+    separated = cv2.bitwise_and(closed_base, cv2.bitwise_not(edges_l))
+    return closed_base, separated
 
 
 def isolate_leaf_on_solid_bg(
@@ -292,13 +361,14 @@ def isolate_leaf_on_solid_bg(
     leaf_mask: np.ndarray | None = None,
     bg_rgb: tuple[int, int, int] = STUDIO_BG_RGB,
     target_size: int = 256,
-    pad_fraction: float = 0.12,
+    pad_fraction: float = 0.06,
     return_intermediates: bool = False,
 ) -> Image.Image | tuple[Image.Image, dict]:
-    """Deeply isolate a single leaf silhouette (using mask + GrabCut) and center it on a solid background.
+    """Deeply isolate a single leaf silhouette (hole-filled mask + GrabCut) on a solid studio background.
 
-    M5: Retinex illumination normalization is applied before GrabCut so that
-    harsh sunlight or deep canopy shadows do not corrupt the segmentation mask.
+    M5: Luminance-only Retinex normalizes field lighting before mask extraction.
+    Interior holes are filled both pre- and post-GrabCut so yellow/brown disease lesions
+    inside the leaf contour are never misclassified as background.
     """
     rgb = np.array(crop_img.convert("RGB"))
     h, w = rgb.shape[:2]
@@ -316,30 +386,32 @@ def isolate_leaf_on_solid_bg(
             }
         return crop_img
 
-    # M5: Normalize field illumination before mask extraction
+    # M5: Normalize field luminance before mask extraction (preserves lesion hue/chroma)
     rgb_ret = _apply_retinex(rgb)
 
-    initial_mask = leaf_mask.copy() if leaf_mask is not None else _foliage_mask_lab_hsv(rgb_ret)
+    if leaf_mask is not None:
+        initial_mask = leaf_mask.copy()
+    else:
+        initial_mask = cv2.bitwise_or(_foliage_mask_lab_hsv(rgb), _foliage_mask_lab_hsv(rgb_ret))
+
     if initial_mask.shape[:2] != (h, w):
         initial_mask = cv2.resize(initial_mask, (w, h), interpolation=cv2.INTER_NEAREST)
 
-    # M2: If green/yellow mask is nearly empty, try dead-foliage fallback
+    # Seal interior disease lesions & chlorotic patches so GrabCut preserves them as leaf tissue
+    initial_mask = _fill_mask_holes(initial_mask, close_ksize=7)
+
     if float(np.mean(initial_mask > 0)) < 0.04:
-        dead_mask = _foliage_mask_lab_hsv(rgb)   # original (no Retinex) for brown detection
-        if float(np.mean(dead_mask > 0)) >= 0.04:
-            initial_mask = dead_mask
-        else:
-            if return_intermediates:
-                return crop_img, {
-                    "original_rgb": rgb,
-                    "retinex_rgb": rgb_ret,
-                    "initial_mask": initial_mask,
-                    "grabcut_mask": initial_mask,
-                    "balanced_rgb": rgb_ret,
-                    "solid_rgb": rgb,
-                    "mask_fg_ratio": float(np.mean(initial_mask > 0)),
-                }
-            return crop_img
+        if return_intermediates:
+            return crop_img, {
+                "original_rgb": rgb,
+                "retinex_rgb": rgb_ret,
+                "initial_mask": initial_mask,
+                "grabcut_mask": initial_mask,
+                "balanced_rgb": rgb_ret,
+                "solid_rgb": rgb,
+                "mask_fg_ratio": float(np.mean(initial_mask > 0)),
+            }
+        return crop_img
 
     # Always mark a 2px outer border as sure background so GrabCut has clean background seeds
     gc_mask = np.full((h, w), cv2.GC_PR_BGD, dtype=np.uint8)
@@ -366,13 +438,14 @@ def isolate_leaf_on_solid_bg(
     else:
         refined = initial_mask
 
-    # Keep only the single largest connected leaf component
+    # Keep only the single largest connected leaf component and seal any interior lesion holes
     num_comp, labels, stats, _ = cv2.connectedComponentsWithStats(refined, connectivity=8)
     if num_comp > 1:
         areas = stats[1:, cv2.CC_STAT_AREA]
         best_id = int(np.argmax(areas)) + 1
         if areas[best_id - 1] >= 0.03 * (h * w):
             refined = np.where(labels == best_id, 255, 0).astype(np.uint8)
+    refined = _fill_mask_holes(refined, close_ksize=5)
 
     if float(np.mean(refined > 0)) < 0.03:
         refined = initial_mask
@@ -535,11 +608,12 @@ def _rank_candidates_by_anomaly(
     image: Image.Image,
     candidates: list[tuple[float, tuple[int, int, int, int], str, np.ndarray | None]],
 ) -> list[tuple[float, tuple[int, int, int, int], str, np.ndarray | None, float, tuple[str, ...]]]:
-    """Rank all candidate leaves by visual abnormality & canopy outlier score so only suspicious ones go to AI."""
+    """Rank all candidate leaves by visual abnormality & leaf size integrity so real leaves go to AI first."""
     if not candidates:
         return []
 
     rgb_full = np.array(image.convert("RGB"))
+    img_area = max(1, rgb_full.shape[0] * rgb_full.shape[1])
     feats_list: list[dict] = []
     for _conf, (x1, y1, x2, y2), _lbl, c_mask in candidates:
         patch = rgb_full[y1:y2, x1:x2]
@@ -552,15 +626,21 @@ def _rank_candidates_by_anomaly(
 
     ranked = []
     for (conf, bbox, lbl, c_mask), f in zip(candidates, feats_list):
+        x1, y1, x2, y2 = bbox
+        area_ratio = ((x2 - x1) * (y2 - y1)) / img_area
+        # Reward well-framed real leaves (~2-25% of frame) and gently penalize tiny edge scraps
+        size_score = min(1.0, area_ratio / 0.04)
+
         outlier_dist = min(1.0, (abs(f["mean_a"] - med_a) + abs(f["mean_b"] - med_b)) / 35.0)
         texture_spike = min(1.0, f["lap_var"] / max(300.0, 2.5 * med_lap))
         color_het = min(1.0, f["color_std"] / 22.0)
 
         anomaly = (
-            0.45 * f["symptom_ratio"]
-            + 0.25 * outlier_dist
-            + 0.15 * color_het
-            + 0.15 * texture_spike
+            0.38 * f["symptom_ratio"]
+            + 0.18 * outlier_dist
+            + 0.14 * color_het
+            + 0.12 * texture_spike
+            + 0.18 * size_score
         )
         anomaly = round(float(np.clip(anomaly, 0.0, 1.0)), 4)
 
@@ -580,23 +660,37 @@ def _rank_candidates_by_anomaly(
 
         ranked.append((conf, bbox, lbl, c_mask, anomaly, tuple(reasons)))
 
-    # Sort primarily by anomaly_score (most abnormal/distinctive first), then detection confidence
+    # Sort primarily by anomaly_score (most abnormal/well-sized leaves first), then detection confidence
     ranked.sort(key=lambda item: (item[4], item[0]), reverse=True)
     return ranked
+
+
+def _box_overlap_ratios(b1: tuple[int, int, int, int], b2: tuple[int, int, int, int]) -> tuple[float, float]:
+    """Return (IoU, intersection_over_min_box_area) for smart YOLO + OpenCV hybrid merging."""
+    ix1, iy1 = max(b1[0], b2[0]), max(b1[1], b2[1])
+    ix2, iy2 = min(b1[2], b2[2]), min(b1[3], b2[3])
+    if ix2 <= ix1 or iy2 <= iy1:
+        return 0.0, 0.0
+    inter = (ix2 - ix1) * (iy2 - iy1)
+    a1 = max(1, (b1[2] - b1[0]) * (b1[3] - b1[1]))
+    a2 = max(1, (b2[2] - b2[0]) * (b2[3] - b2[1]))
+    iou = inter / max(1, a1 + a2 - inter)
+    io_min = inter / min(a1, a2)
+    return float(iou), float(io_min)
 
 
 def _opencv_split_leaves(
     image: Image.Image,
     max_leaves: int = 12,
-    min_box_ratio: float = 0.003,
+    min_box_ratio: float = 0.008,
     max_box_ratio: float = 0.95,
     rejected_out: list[dict] | None = None,
     accepted_metrics_out: dict[tuple[int, int, int, int], dict] | None = None,
 ) -> list[tuple[float, tuple[int, int, int, int], str, np.ndarray]]:
     """Segment individual leaves using edge-carved foliage masking + local-maxima Watershed.
 
-    Zoomed-in guard: if the uncarved foliage mask consists of 1-2 dominant connected
-    components (accounting for >= 75% of all foliage pixels), return them intact rather
+    Zoomed-in guard: if the uncarved foliage mask consists of 1-2 compact dominant connected
+    components (accounting for >= 72% of all foliage pixels), return them intact rather
     than letting internal leaf veins/lesions trigger Watershed over-segmentation.
     """
     rgb = np.array(image.convert("RGB"))
@@ -634,7 +728,7 @@ def _opencv_split_leaves(
                     patch_rgb = rgb[y1:y2, x1:x2]
                     patch_mask = comp_mask[y1:y2, x1:x2]
                     solidity = float(np.mean(patch_mask > 0))
-                    # Sprawling whole-canopy meshes span >80% with Swiss-cheese gaps (solidity < 0.44);
+                    # Sprawling whole-canopy meshes span >75% with Swiss-cheese gaps (solidity < 0.44);
                     # only treat dense intact blobs as genuine zoomed-in 1- or 2-leaf close-ups.
                     if ratio > 0.75 and solidity < 0.44:
                         continue
@@ -662,13 +756,14 @@ def _opencv_split_leaves(
                 if zoomed_candidates:
                     return zoomed_candidates
 
-    # Distance transform on edge-carved mask so each leaf has its own distance peak
+    # Distance transform on edge-carved mask with larger spatial peaks to prevent over-fragmentation
     dist = cv2.distanceTransform(sep_mask, cv2.DIST_L2, 5)
-    dist_smooth = cv2.GaussianBlur(dist, (5, 5), 0)
+    dist_smooth = cv2.GaussianBlur(dist, (7, 7), 0)
 
-    # Find local maxima separated by ~min_dim/10 pixels to seed individual leaves
-    peak_k = max(15, (min(img_h, img_w) // 10) | 1)
-    local_max = (dist_smooth == cv2.dilate(dist_smooth, np.ones((peak_k, peak_k), np.uint8))) & (dist_smooth >= 2.2)
+    min_dim = min(img_h, img_w)
+    peak_k = max(21, (min_dim // 6) | 1)
+    dist_thresh = max(4.0, min_dim * 0.011)
+    local_max = (dist_smooth == cv2.dilate(dist_smooth, np.ones((peak_k, peak_k), np.uint8))) & (dist_smooth >= dist_thresh)
     sure_fg = cv2.dilate(local_max.astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
 
     sure_bg = cv2.dilate(base_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)), iterations=2)
@@ -689,7 +784,7 @@ def _opencv_split_leaves(
         y1, y2 = int(ys.min()), int(ys.max()) + 1
         bw, bh = x2 - x1, y2 - y1
         ratio = (bw * bh) / img_area
-        if ratio < min_box_ratio or ratio > max_box_ratio or bw < 28 or bh < 28:
+        if ratio < min_box_ratio or ratio > max_box_ratio or bw < 36 or bh < 36:
             continue
 
         # Filter out overly skinny stems (aspect ratio > 4.2)
@@ -697,12 +792,31 @@ def _opencv_split_leaves(
         if aspect > 4.2:
             continue
 
-        # Score by leaf solidity + foliage density, and reject smooth glossy fruits
+        # Score by leaf solidity + foliage density, reject soil/stakes & smooth fruits
         solidity = float(np.mean(comp_mask[y1:y2, x1:x2] > 0))
-        if solidity < 0.16:
+        if solidity < 0.18:
             continue
         patch_rgb = rgb[y1:y2, x1:x2]
         patch_mask = comp_mask[y1:y2, x1:x2]
+
+        is_clutter, clutter_reason = _is_soil_or_non_leaf_clutter(patch_rgb, patch_mask)
+        if is_clutter:
+            if rejected_out is not None:
+                rejected_out.append({
+                    "bbox": (x1, y1, x2, y2),
+                    "source": "cv_clutter_guard",
+                    "label": "soil_or_stake_rejected",
+                    "is_fruit": False,
+                    "reason": clutter_reason,
+                    "circularity": 0.0,
+                    "vein_density": 0.0,
+                    "aspect_ratio": round(aspect, 3),
+                    "mean_texture": 0.0,
+                    "smooth_ratio": 0.0,
+                    "glossy_ratio": 0.0,
+                })
+            continue
+
         fruit_info = _analyze_fruit_metrics(patch_rgb, patch_mask)
         if fruit_info["is_fruit"]:
             if rejected_out is not None:
@@ -714,8 +828,6 @@ def _opencv_split_leaves(
                 })
             continue
 
-        # M2: Accept brown/necrotic dead-foliage regions even if they look non-green
-        # (they would normally be filtered by the HSV green mask but are valid disease candidates)
         is_dead_leaf = _is_dead_foliage_valid(patch_rgb, patch_mask)
 
         # Pad slightly while keeping the exact pixel mask aligned
@@ -723,8 +835,7 @@ def _opencv_split_leaves(
         cx1, cy1 = max(0, x1 - px), max(0, y1 - py)
         cx2, cy2 = min(img_w, x2 + px), min(img_h, y2 + py)
         crop_mask = comp_mask[cy1:cy2, cx1:cx2]
-        # M2: dead/necrotic leaves get a boosted anomaly score so triage selects them first
-        dead_bonus = 0.15 if is_dead_leaf else 0.0
+        dead_bonus = 0.12 if is_dead_leaf else 0.0
         score = round(min(0.96, 0.45 + 0.5 * solidity + dead_bonus), 4)
         label = "cv_dead_leaf" if is_dead_leaf else "cv_watershed_leaf"
         bbox_key = (cx1, cy1, cx2, cy2)
@@ -754,6 +865,7 @@ class YoloWorldLeafDetector:
         env_weights = os.getenv("PHYTOSYNC_YOLO_WORLD_WEIGHTS")
         self.weights_path = str(weights_path or env_weights or default_weights)
         self.prompts = prompts or list(DEFAULT_LEAF_PROMPTS)
+        self._active_prompts: list[str] = list(self.prompts)
         self.conf_threshold = conf_threshold
         self.iou_threshold = iou_threshold
         self.min_box_ratio = min_box_ratio
@@ -764,6 +876,18 @@ class YoloWorldLeafDetector:
         self.last_diagnostics: dict = {}
         self._model = None
         self._lock = threading.Lock()
+
+    def _build_prompts(self, crop_filter: str | None = None) -> list[str]:
+        if not crop_filter:
+            return list(self.prompts)
+        crop_clean = crop_filter.strip().lower().replace("_", " ")
+        specific = [
+            f"{crop_clean} leaf",
+            f"diseased {crop_clean} leaf",
+            f"{crop_clean} foliage",
+        ]
+        merged = specific + [p for p in self.prompts if p not in specific]
+        return merged
 
     def _load(self) -> None:
         if self._model is not None:
@@ -776,6 +900,7 @@ class YoloWorldLeafDetector:
                 weights_file.parent.mkdir(parents=True, exist_ok=True)
                 model = YOLOWorld(str(weights_file))
                 model.set_classes(self.prompts)
+                self._active_prompts = list(self.prompts)
                 self._model = model
 
     def detect_and_crop(
@@ -783,14 +908,19 @@ class YoloWorldLeafDetector:
         image_bytes: bytes,
         max_leaves: int = 9,
         collect_diagnostics: bool = False,
+        crop_filter: str | None = None,
     ) -> list[DetectedLeaf]:
         """Detect individual leaves, produce dual cuts (solid-bg + natural-bg) per leaf (up to 18 total cuts)."""
         self._load()
         image = Image.open(io.BytesIO(image_bytes)).convert("RGB")
         img_w, img_h = image.size
         img_area = max(1, img_w * img_h)
+        target_prompts = self._build_prompts(crop_filter)
 
         with self._lock:
+            if target_prompts != self._active_prompts:
+                self._model.set_classes(target_prompts)
+                self._active_prompts = target_prompts
             results = self._model.predict(
                 source=image,
                 conf=self.conf_threshold,
@@ -810,7 +940,7 @@ class YoloWorldLeafDetector:
                 x1, y1, x2, y2 = [float(v) for v in box.xyxy[0].tolist()]
                 conf = float(box.conf[0].item())
                 cls_idx = int(box.cls[0].item()) if box.cls is not None else 0
-                label = self.prompts[cls_idx] if 0 <= cls_idx < len(self.prompts) else "leaf"
+                label = target_prompts[cls_idx] if 0 <= cls_idx < len(target_prompts) else "leaf"
                 if label in FRUIT_PROMPT_LABELS:
                     rejected_candidates.append({
                         "bbox": (max(0, int(x1)), max(0, int(y1)), min(img_w, int(x2)), min(img_h, int(y2))),
@@ -840,10 +970,27 @@ class YoloWorldLeafDetector:
                 cy1 = max(0, int(round(y1 - py)))
                 cx2 = min(img_w, int(round(x2 + px)))
                 cy2 = min(img_h, int(round(y2 + py)))
-                if cx2 - cx1 < 24 or cy2 - cy1 < 24:
+                if cx2 - cx1 < 28 or cy2 - cy1 < 28:
                     continue
 
                 crop_rgb = np.array(image.crop((cx1, cy1, cx2, cy2)))
+                is_clutter, clutter_reason = _is_soil_or_non_leaf_clutter(crop_rgb)
+                if is_clutter:
+                    rejected_candidates.append({
+                        "bbox": (cx1, cy1, cx2, cy2),
+                        "source": "yolo_clutter_guard",
+                        "label": label,
+                        "is_fruit": False,
+                        "reason": clutter_reason,
+                        "circularity": 0.0,
+                        "vein_density": 0.0,
+                        "aspect_ratio": round(max(bw, bh) / max(1.0, min(bw, bh)), 3),
+                        "mean_texture": 0.0,
+                        "smooth_ratio": 0.0,
+                        "glossy_ratio": 0.0,
+                    })
+                    continue
+
                 fruit_info = _analyze_fruit_metrics(crop_rgb)
                 if fruit_info["is_fruit"]:
                     rejected_candidates.append({
@@ -864,7 +1011,7 @@ class YoloWorldLeafDetector:
             cv_candidates = _opencv_split_leaves(
                 image,
                 max_leaves=max_leaves,
-                min_box_ratio=0.003,
+                min_box_ratio=0.008,
                 max_box_ratio=self.max_box_ratio,
                 rejected_out=cv_rejected,
                 accepted_metrics_out=cv_metrics,
@@ -874,27 +1021,45 @@ class YoloWorldLeafDetector:
                 rejected_candidates.extend(cv_rejected)
                 accepted_fruit_metrics.update(cv_metrics)
                 detection_source = "opencv_fallback"
-        elif len(candidates) == 1:
-            # Only split if YOLO-World boxed an entire dense multi-leaf canopy (> 70% of frame)
-            # AND OpenCV clearly sees multiple distinct leaves (not a single zoomed-in leaf).
+        elif len(candidates) < 3:
+            # Hybrid YOLO + OpenCV completion:
+            # 1) If YOLO boxed a giant canopy (>70%) and OpenCV sees >=3 leaves, replace canopy box.
+            # 2) Otherwise (e.g. YOLO found 1-2 leaves and missed neighboring ones), keep YOLO boxes
+            #    and merge any non-overlapping OpenCV Watershed leaves (IoU < 0.35 & io_min < 0.55).
             _, (bx1, by1, bx2, by2), _, _ = candidates[0]
             single_ratio = ((bx2 - bx1) * (by2 - by1)) / img_area
-            if single_ratio > 0.70:
-                cv_rejected = []
-                cv_metrics = {}
-                cv_candidates = _opencv_split_leaves(
-                    image,
-                    max_leaves=max_leaves,
-                    min_box_ratio=0.003,
-                    max_box_ratio=self.max_box_ratio,
-                    rejected_out=cv_rejected,
-                    accepted_metrics_out=cv_metrics,
-                )
-                if len(cv_candidates) >= 3:
-                    candidates = cv_candidates
+            cv_rejected = []
+            cv_metrics = {}
+            cv_candidates = _opencv_split_leaves(
+                image,
+                max_leaves=max_leaves,
+                min_box_ratio=0.008,
+                max_box_ratio=self.max_box_ratio,
+                rejected_out=cv_rejected,
+                accepted_metrics_out=cv_metrics,
+            )
+            if len(candidates) == 1 and single_ratio > 0.70 and len(cv_candidates) >= 3:
+                candidates = cv_candidates
+                rejected_candidates.extend(cv_rejected)
+                accepted_fruit_metrics.update(cv_metrics)
+                detection_source = "opencv_canopy_split"
+            elif cv_candidates:
+                added = 0
+                for c_item in cv_candidates:
+                    _, c_box, c_lbl, _ = c_item
+                    # Avoid duplicating a zoomed-in leaf already boxed by YOLO
+                    if c_lbl == "cv_zoomed_leaf":
+                        overlaps_existing = any(_box_overlap_ratios(c_box, y_box)[0] >= 0.25 or _box_overlap_ratios(c_box, y_box)[1] >= 0.45 for _, y_box, _, _ in candidates)
+                    else:
+                        overlaps_existing = any(_box_overlap_ratios(c_box, y_box)[0] >= 0.35 or _box_overlap_ratios(c_box, y_box)[1] >= 0.55 for _, y_box, _, _ in candidates)
+                    if not overlaps_existing:
+                        candidates.append(c_item)
+                        if c_box in cv_metrics:
+                            accepted_fruit_metrics[c_box] = cv_metrics[c_box]
+                        added += 1
+                if added > 0:
                     rejected_candidates.extend(cv_rejected)
-                    accepted_fruit_metrics.update(cv_metrics)
-                    detection_source = "opencv_canopy_split"
+                    detection_source = "hybrid_yolo_plus_cv"
 
         ranked = _rank_candidates_by_anomaly(image, candidates)
         total_scanned = len(ranked)
