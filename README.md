@@ -1,8 +1,8 @@
 <div align="center">
 
-<img src="docs/PhytoSync_Smart_Farming_Banner.png" width="100%" alt="PhytoSync smart farming banner">
-
 # PhytoSync
+
+<img src="docs/PhytoSync_Smart_Farming_Banner.png" width="100%" alt="PhytoSync smart farming banner">
 
 ### AI-powered crop health and farm advisory platform
 
