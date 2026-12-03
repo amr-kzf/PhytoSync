@@ -28,6 +28,17 @@
 
 PhytoSync gives farmers and agricultural teams one accessible workspace for diagnosis and operational farm guidance. The application is split into a farmer-facing Flask platform and a standalone FastAPI image/advisory service.
 
+## Try PhytoSync
+
+- **[Open the live dashboard](https://phytosync-au9pllsx.manus.space/dashboard)** — hosted app with the disease models ready to try.
+- **[Chat with the PhytoSync AI Agent on Telegram](https://t.me/PhytoSyncbot)** — the project-connected Telegram assistant.
+- **Demo dashboard account — Mariam Hassan**
+  - Email: `mariam@phytosync.app`
+  - Password: `demo123`
+  - [Sign in and open the dashboard](https://phytosync-au9pllsx.manus.space/login)
+
+The demo account is shared. Please do not enter personal or sensitive information.
+
 The central principle is simple:
 
 > **The image classifier is the source of truth for plant-pathology output.**
