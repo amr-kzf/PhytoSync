@@ -1,9 +1,6 @@
 <div align="center">
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="static/images/Logo_Trim.png">
-  <img src="static/images/Logo_Trim.png" width="180" alt="PhytoSync logo">
-</picture>
+<img src="docs/PhytoSync_Smart_Farming_Banner.png" width="100%" alt="PhytoSync smart farming banner">
 
 # PhytoSync
 
