@@ -30,14 +30,12 @@ PhytoSync gives farmers and agricultural teams one accessible workspace for diag
 
 ## Try PhytoSync
 
-- **[Open the live dashboard](https://phytosync-au9pllsx.manus.space/dashboard)** — hosted app with the disease models ready to try.
-- **[Chat with the PhytoSync AI Agent on Telegram](https://t.me/PhytoSyncbot)** — the project-connected Telegram assistant.
-- **Demo dashboard account — Mariam Hassan**
+- **[Open the live dashboard](https://phytosync-au9pllsx.manus.space/)** — hosted app with the disease models ready to try.
+- - **Demo dashboard account — Mariam Hassan**
   - Email: `mariam@phytosync.app`
   - Password: `demo123`
   - [Sign in and open the dashboard](https://phytosync-au9pllsx.manus.space/login)
-
-The demo account is shared. Please do not enter personal or sensitive information.
+- **[Chat with the PhytoSync AI Agent on Telegram](https://t.me/PhytoSyncbot)** — the project-connected Telegram assistant.
 
 The central principle is simple:
 
